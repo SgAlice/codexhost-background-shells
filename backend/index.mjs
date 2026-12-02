@@ -539,6 +539,11 @@ export function sleepSeconds(command) {
   return total > 0 ? total : null;
 }
 
+const SIGNALS = { 1: "SIGHUP", 2: "SIGINT", 3: "SIGQUIT", 6: "SIGABRT", 9: "SIGKILL", 13: "SIGPIPE", 14: "SIGALRM", 15: "SIGTERM" };
+function signalName(n) {
+  return SIGNALS[n] ?? null;
+}
+
 function shellKey(sessionId, taskId) {
   return `${sessionId}:${taskId}`;
 }
@@ -707,6 +712,9 @@ async function collect(states) {
       const n = (s.notifiedStatus ?? "").toLowerCase();
       status = n === "completed" || n === "success" ? "completed" : n === "killed" || n === "stopped" ? "killed" : n === "failed" ? "failed" : n || "completed";
       if (status === "failed" && (s.stopRequestedAt || stoppedHere.has(shellKey(s.sessionId, s.taskId)))) status = "killed";
+      // Exit codes 129-159 mean "terminated by a signal" (143 = SIGTERM, 137 = SIGKILL, ...):
+      // someone stopped the shell; that is not a failure of the command itself.
+      if (status === "failed" && s.exitCode > 128 && s.exitCode < 160) status = "killed";
     } else {
       const h = s.outputFile ? holders.get(s.outputFile) : null;
       if (h && h.pids.length) {
@@ -747,6 +755,7 @@ async function collect(states) {
       outputSize,
       stopRequested: Boolean(s.stopRequestedAt || stoppedHere.has(shellKey(s.sessionId, s.taskId))),
       timer,
+      signal: status === "killed" && s.exitCode > 128 && s.exitCode < 160 ? signalName(s.exitCode - 128) : null,
     });
   }
   if (schedRaw.length) {

@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.2.1 — 2026-12-03
+
+- Shells that end with a signal exit code (129–159, for example 143 = SIGTERM) are now shown as **stopped** (grey, with the signal name when it is known) instead of **failed** (red). When a shell is stopped from outside (`kill`, a service restart, or the plugin's Stop button), Claude Code reports it as "failed with exit code 143/144", which made the list look full of errors. Real failures such as `exit 1` or `exit 128` stay red.
+
 ## 1.2.0 — 2026-12-03
 
 - **Sleep timers**: background shells that start with `sleep N` (for example `sleep 300 && echo done` or `sleep 5m; …`) are shown as timers. They count as scheduled in the pill (`· ⏱ 1 scheduled · next in 3m 25s ·`), and the list and details show the end time with a live countdown. You can still stop them like any other shell.

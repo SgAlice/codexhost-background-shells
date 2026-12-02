@@ -163,6 +163,7 @@ export function createShellBrowser(host, opts) {
   function statusLabel(s) {
     const base = t(`status.${s.status}`);
     if ((s.status === "completed" || s.status === "failed") && s.exitCode != null) return `${base} (exit ${s.exitCode})`;
+    if (s.status === "killed" && s.signal) return `${base} (${s.signal})`;
     return base;
   }
 
