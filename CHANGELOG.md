@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.4.0 — 2026-12-03
+
+- Renamed to **Shell后台面板 / Shell Background Panel**. The extension ID stays `background-shells`, so existing installs update in place.
+
 ## 1.3.0 — 2026-12-03
 
 - **More timers recognised.** Besides `sleep N`, these wait-only shells are now shown as timers with a countdown: `caffeinate -t N`, `perl -e 'select(undef,undef,undef,N)'` and `perl`/`ruby -e 'sleep N'`, `python3 -c 'import time; time.sleep(N)'`, `node -e 'setTimeout(()=>{},MS)'`, `ping -c N -i I` to localhost (or lasting 30 s or more), and `timeout N tail -f /dev/null`.

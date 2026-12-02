@@ -1,4 +1,4 @@
-# Background Shells & Tasks · 后台 Shell 与定时任务
+# Shell后台面板 · Shell Background Panel
 
 ![Background tasks](assets/preview-list.png)
 
