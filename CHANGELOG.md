@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.3.0 — 2026-12-03
+
+- **More timers recognised.** Besides `sleep N`, these wait-only shells are now shown as timers with a countdown: `caffeinate -t N`, `perl -e 'select(undef,undef,undef,N)'` and `perl`/`ruby -e 'sleep N'`, `python3 -c 'import time; time.sleep(N)'`, `node -e 'setTimeout(()=>{},MS)'`, `ping -c N -i I` to localhost (or lasting 30 s or more), and `timeout N tail -f /dev/null`.
+- When the command is not recognised, the agent's description can still mark a shell as a timer, for example "Wait 5 minutes", "5分待つ" or "等待5分钟".
+- Timer labels no longer say "sleep": `⏱ 5m · Timer`.
+
 ## 1.2.4 — 2026-12-03
 
 - Fixed: shells that an agent stopped with `TaskStop` were shown as "exited (unreported)". Claude Code sends no completion notice for `TaskStop`; it only writes `[killed]` at the end of the output file. The plugin now reads that marker, and the `[exited with code N]` marker, so these shells show as **stopped**, **completed** or **failed**.

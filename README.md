@@ -4,7 +4,7 @@
 
 codexhost 插件（`manifestVersion: 2`）。Claude Code Agent 用 `run_in_background` 启动命令（或命令超过 2 分钟被转入后台）后，codexhost 会把这一轮显示为「已完成」，界面上看不到 Shell 仍在运行。本插件把 Claude Code CLI 的 `· 1 shell ·` 与「Shell details」视图带到 codexhost。
 
-从 1.2 起，以 `sleep N` 开头的后台 Shell 会显示为**计时器**（标记中计入定时并显示倒计时）。从 1.1 起也显示 `CronCreate` / `ScheduleWakeup` 创建的**定时任务**：下次执行时间与倒计时、是否已执行、是否已取消，以及会话的 Claude 进程结束后任务是否已丢失（仅本会话的任务会随进程消失）。
+从 1.2 起，只用于等待的后台 Shell（`sleep N`、`caffeinate -t N`、perl/python/node 的定时等待、ping 本机等，或说明为「Wait 5 minutes」的 Shell）会显示为**计时器**（标记中计入定时并显示倒计时）。从 1.1 起也显示 `CronCreate` / `ScheduleWakeup` 创建的**定时任务**：下次执行时间与倒计时、是否已执行、是否已取消，以及会话的 Claude 进程结束后任务是否已丢失（仅本会话的任务会随进程消失）。
 
 > A codexhost plugin that shows the background shells a Claude Code agent left running: a CLI-style `· 1 shell ·` pill under the composer, Shell details with live output and Stop, and a page listing shells across all sessions.
 

@@ -523,20 +523,77 @@ async function buildThreadIndex(dataRoot, wanted) {
 // ---------------------------------------------------------------------------------------------
 // Shell assembly
 
+const UNIT = { s: 1, m: 60, h: 3600, d: 86400 };
+const num = String.raw`(\d+(?:\.\d+)?)`;
+// The waiting command must be the first command; anything may follow (`&& echo done`, `; say hi`).
+const END = String.raw`\s*(?:$|[;&|)\n#])`;
+const WAIT_PATTERNS = [
+  // sleep 300 / sleep 5m / sleep 1m 30s / (sleep 60; …)
+  [new RegExp(String.raw`^\s*(?:\(\s*)?sleep((?:\s+\d+(?:\.\d+)?[smhd]?)+)` + END), (m) =>
+    m[1].trim().split(/\s+/).reduce((t, p) => t + parseFloat(p) * UNIT[/[smhd]$/.test(p) ? p.slice(-1) : "s"], 0)],
+  // caffeinate -t 300 (other flags allowed)
+  [new RegExp(String.raw`^\s*caffeinate\b[^;&|\n]*?\s-t\s*` + num + END), (m) => +m[1]],
+  // ping -c 301 -i 1 host  → (count - 1) × interval
+  [/^\s*ping\b([^;&|\n]*)/, (m) => {
+    const c = /\s-c\s*(\d+)/.exec(m[1]);
+    if (!c) return null;
+    const i = /\s-i\s*(\d+(?:\.\d+)?)/.exec(m[1]);
+    const secs = (Number(c[1]) - 1) * (i ? Number(i[1]) : 1);
+    // A short ping to a real host is a network check, not a timer.
+    const loopback = /\s(?:localhost|127\.0\.0\.1|::1)\b/.test(m[1]);
+    return loopback || secs >= 30 ? secs : null;
+  }],
+  // perl -e 'select(undef, undef, undef, 300)' / perl -e 'sleep 300' / ruby -e 'sleep 300'
+  [new RegExp(String.raw`^\s*perl\s+-e\s*(['"])\s*select\s*\(\s*undef\s*,\s*undef\s*,\s*undef\s*,\s*` + num + String.raw`\s*\)\s*;?\s*\1`), (m) => +m[2]],
+  [new RegExp(String.raw`^\s*(?:perl|ruby)\s+-e\s*(['"])\s*sleep\s*\(?\s*` + num + String.raw`\s*\)?\s*;?\s*\1`), (m) => +m[2]],
+  // python3 -c 'import time; time.sleep(300)'
+  [new RegExp(String.raw`^\s*python3?\s+-c\s*(['"])\s*import time\s*;\s*time\.sleep\(\s*` + num + String.raw`\s*\)\s*;?\s*\1`), (m) => +m[2]],
+  // node -e 'setTimeout(() => {}, 300000)'  (milliseconds)
+  [new RegExp(String.raw`^\s*node\s+-e\s*(['"])\s*setTimeout\(\s*\(\)\s*=>\s*\{\s*\}\s*,\s*` + num + String.raw`\s*\)\s*;?\s*\1`), (m) => +m[2] / 1000],
+  // timeout 300 tail -f /dev/null / timeout 5m cat
+  [new RegExp(String.raw`^\s*g?timeout\s+(\d+(?:\.\d+)?)([smhd]?)\s+(?:tail\s+-f\s+/dev/null|cat|sleep\s+infinity|read)\b`), (m) => +m[1] * UNIT[m[2] || "s"]],
+];
+
+const DESC_UNITS = [
+  [/^(?:s|sec|secs|second|seconds|秒|秒钟|秒間)$/i, 1],
+  [/^(?:m|min|mins|minute|minutes|分|分钟|分間)$/i, 60],
+  [/^(?:h|hr|hrs|hour|hours|小时|時間)$/i, 3600],
+];
+function descUnit(u) {
+  for (const [re, f] of DESC_UNITS) if (re.test(u)) return f;
+  return null;
+}
+
 /**
- * Seconds of a leading `sleep` (e.g. "sleep 300 && echo done", "sleep 5m; say hi"), or null.
- * Such shells are timers: the agent waits for them to finish instead of scheduling a prompt.
+ * Seconds a shell just waits for, or null. Agents use background shells as timers
+ * ("sleep 300 && echo done", "caffeinate -t 300", a perl select timeout, …); those are shown with
+ * a countdown. Falls back to the agent's description ("Wait 5 minutes", "5分待つ", "等待5分钟")
+ * when the command itself is not recognised.
  */
-export function sleepSeconds(command) {
-  const m = /^\s*(?:\(\s*)?sleep((?:\s+\d+(?:\.\d+)?[smhd]?)+)\s*(?:$|[;&|)\n#])/.exec(String(command ?? ""));
-  if (!m) return null;
-  const mult = { s: 1, m: 60, h: 3600, d: 86400 };
-  let total = 0;
-  for (const part of m[1].trim().split(/\s+/)) {
-    const u = /[smhd]$/.test(part) ? part.slice(-1) : "s";
-    total += parseFloat(part) * mult[u];
+export function waitSeconds(command, description) {
+  const cmd = String(command ?? "");
+  for (const [re, f] of WAIT_PATTERNS) {
+    const m = re.exec(cmd);
+    if (!m) continue;
+    const v = f(m);
+    if (v > 0 && Number.isFinite(v)) return v;
   }
-  return total > 0 ? total : null;
+  const d = String(description ?? "").trim();
+  let m =
+    /^(?:wait|sleep|pause|delay|timer)\b[^,.;:]*?\b(?:for\s+)?(?:about\s+|~\s*)?(\d+(?:\.\d+)?)\s*([a-z]+)\b/i.exec(d) ??
+    /^(?:等待|等|计时)\s*(?:约)?\s*(\d+(?:\.\d+)?)\s*(秒钟|秒|分钟|分|小时)/.exec(d) ??
+    /^(?:約)?\s*(\d+(?:\.\d+)?)\s*(秒間|秒|分間|分|時間)\s*(?:待|の?タイマー|後)/.exec(d);
+  if (m) {
+    const f = descUnit(m[2]);
+    if (f) return +m[1] * f;
+  }
+  return null;
+}
+
+/** Back-compat helper: seconds of a leading `sleep`, or null. */
+export function sleepSeconds(command) {
+  const m = WAIT_PATTERNS[0][0].exec(String(command ?? ""));
+  return m ? WAIT_PATTERNS[0][1](m) : null;
 }
 
 const SIGNALS = { 1: "SIGHUP", 2: "SIGINT", 3: "SIGQUIT", 6: "SIGABRT", 9: "SIGKILL", 13: "SIGPIPE", 14: "SIGALRM", 15: "SIGTERM" };
@@ -739,7 +796,7 @@ async function collect(states) {
     }
     const startMs = Date.parse(s.startedAt ?? s.backgroundedAt ?? "") || null;
     const endMs = endedAt ? Date.parse(endedAt) : status === "running" ? now : null;
-    const sleepFor = sleepSeconds(s.command);
+    const sleepFor = waitSeconds(s.command, s.description);
     const timer = sleepFor && startMs
       ? { seconds: sleepFor, endsAt: new Date(startMs + sleepFor * 1000).toISOString() }
       : null;

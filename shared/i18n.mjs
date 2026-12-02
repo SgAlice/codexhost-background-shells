@@ -2,8 +2,8 @@
 
 const STRINGS = {
   en: {
-    "kind.timer": "Timer (sleep)",
-    "sched.timer": "⏱ sleep {d}",
+    "kind.timer": "Timer",
+    "sched.timer": "⏱ {d}",
     "detail.timer": "Timer",
     "detail.timerEnds": "ends {time}",
     "list.title": "Background tasks",
@@ -96,8 +96,8 @@ const STRINGS = {
     "widget.title": "Background shells running",
   },
   "zh-CN": {
-    "kind.timer": "计时器（sleep）",
-    "sched.timer": "⏱ sleep {d}",
+    "kind.timer": "计时器",
+    "sched.timer": "⏱ {d}",
     "detail.timer": "计时器",
     "detail.timerEnds": "{time} 结束",
     "list.title": "后台任务",
@@ -190,8 +190,8 @@ const STRINGS = {
     "widget.title": "正在运行的后台 Shell",
   },
   ja: {
-    "kind.timer": "タイマー（sleep）",
-    "sched.timer": "⏱ sleep {d}",
+    "kind.timer": "タイマー",
+    "sched.timer": "⏱ {d}",
     "detail.timer": "タイマー",
     "detail.timerEnds": "{time} に終了",
     "list.title": "バックグラウンドタスク",
