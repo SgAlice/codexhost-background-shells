@@ -24,16 +24,18 @@ button { font: inherit; color: inherit; cursor: pointer; }
 /* ---------- pill (CH Web composer dock) ---------- */
 .bs-pill {
   display: inline-flex; align-items: center; gap: 6px;
-  margin: 2px 0 0; padding: 2px 10px;
-  border: 1px solid transparent; border-radius: 999px; background: transparent;
-  font: 12px/18px var(--bs-mono); color: var(--bs-muted);
+  margin: 2px 0 0; padding: 1px 10px;
+  border: 1px solid color-mix(in srgb, var(--bs-accent) 35%, transparent); border-radius: 999px;
+  background: color-mix(in srgb, var(--bs-accent) 10%, transparent);
+  font: 12px/18px var(--bs-mono); color: var(--bs-accent);
   white-space: nowrap; pointer-events: auto;
 }
-.bs-pill:hover { border-color: var(--bs-border); background: color-mix(in srgb, var(--bs-surface) 70%, transparent); }
-.bs-pill.is-running { color: var(--bs-accent); }
+.bs-pill:hover { border-color: color-mix(in srgb, var(--bs-accent) 70%, transparent); background: color-mix(in srgb, var(--bs-accent) 18%, transparent); }
 .bs-pill .bs-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
 .bs-pill.is-running .bs-dot { animation: bs-pulse 1.6s ease-in-out infinite; }
-.bs-pill .bs-sep { opacity: .7; }
+.bs-pill .bs-sep { color: var(--bs-muted); opacity: .8; }
+.bs-pill .bs-num { color: var(--bs-accent); font-weight: 600; }
+.bs-pill .bs-status { font-family: inherit; }
 @keyframes bs-pulse { 0%, 100% { opacity: 1; } 50% { opacity: .25; } }
 @media (prefers-reduced-motion: reduce) { .bs-pill.is-running .bs-dot, .bs-status-dot.running { animation: none; } }
 

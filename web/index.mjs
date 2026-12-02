@@ -100,28 +100,29 @@ export async function activate(api) {
     const pending = schedList.filter((s) => s.status === "scheduled");
     const latest = list[0];
     const parts = [];
+    const sep = () => h("span", { class: "bs-sep", text: "·" });
+    const status = (st) => h("span", { class: `bs-status ${st}`, text: t(`status.${st}`) });
     if (shellList.length) {
       const n = running || shellList.length;
-      parts.push(h("span", { text: t(n === 1 ? "pill.one" : "pill.many", { n }) }));
-      if (running) parts.push(h("span", { class: "bs-sep", text: `· ${t("pill.running")}` }));
+      parts.push(h("span", { class: "bs-num", text: t(n === 1 ? "pill.one" : "pill.many", { n }) }));
+      parts.push(sep(), status(running ? "running" : shellList[0].status));
     }
     if (schedList.length) {
-      if (parts.length) parts.push(h("span", { class: "bs-sep", text: "·" }));
+      if (parts.length) parts.push(sep());
       const n = pending.length || schedList.length;
-      parts.push(h("span", { text: `⏰ ${t(n === 1 ? "pill.sched.one" : "pill.sched.many", { n })}` }));
+      parts.push(h("span", { class: "bs-num", text: `⏰ ${t(n === 1 ? "pill.sched.one" : "pill.sched.many", { n })}` }));
       const next = pending.map((s) => Date.parse(s.nextFireAt ?? "")).filter(Boolean).sort((a, b) => a - b)[0];
-      if (next) parts.push(h("span", { class: "bs-sep", "data-countdown": new Date(next).toISOString(), text: `· ${countdownText(next)}` }));
-      else if (!pending.length) parts.push(h("span", { class: "bs-sep", text: `· ${t(`status.${schedList[0].status}`)}` }));
+      parts.push(sep());
+      if (next) parts.push(h("span", { class: "bs-status scheduled", "data-countdown": new Date(next).toISOString(), text: countdownText(next) }));
+      else parts.push(status(pending.length ? "scheduled" : schedList[0].status));
     }
     const active = running || pending.length;
     u.pill.className = `bs-pill${active ? " is-running" : ""}`;
     u.pill.replaceChildren(
-      h("span", { class: "bs-sep", text: "·" }),
       active
         ? h("span", { class: "bs-dot" })
         : h("span", { class: `bs-status-dot ${latest?.status ?? "completed"}`, style: "width:6px;height:6px" }),
       ...parts,
-      h("span", { class: "bs-sep", text: "·" }),
     );
   }
 
@@ -138,7 +139,7 @@ export async function activate(api) {
   const tickPill = () => {
     if (signal.aborted) return;
     const el = ui?.pill.querySelector("[data-countdown]");
-    if (el) el.textContent = `· ${countdownText(Date.parse(el.dataset.countdown))}`;
+    if (el) el.textContent = countdownText(Date.parse(el.dataset.countdown));
     setTimeout(tickPill, 1000);
   };
   tickPill();

@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.1 — 2026-12-03
+
+- The composer pill always has color now. Counts use the theme accent (blue in CH Web), and each status word uses its status color (running / scheduled blue, completed / fired green, failed red, cancelled grey). The pill also has a light accent background and border, so it stands out in the composer's stats bar. Before this fix, the whole pill turned grey when nothing was running.
+
 ## 1.1.0 — 2026-12-03
 
 - **Scheduled tasks**: prompts scheduled with `CronCreate` (one-shot and recurring) and `ScheduleWakeup` now appear next to background shells. Each one shows its schedule, the next run with a live countdown, when it fired, the 7-day expiry of recurring jobs, and whether the session's Claude process is still alive.

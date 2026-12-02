@@ -5,7 +5,7 @@
     "en": "Background Shells & Tasks",
     "zh-CN": "后台 Shell 与定时任务"
   },
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": {
     "en": "See what a Claude Code agent left running after the turn “finished”: background shells (status, runtime, command, live output, stop) and scheduled prompts from CronCreate / ScheduleWakeup (next run countdown, fired / cancelled / lost). CLI-style “· 1 shell · ⏰ 1 scheduled ·” pill under the composer, plus a page across sessions.",
     "zh-CN": "查看 Claude Code Agent 在一轮「已完成」后仍在后台进行的事情：后台 Shell（状态、运行时长、命令、实时输出、停止）以及 CronCreate / ScheduleWakeup 创建的定时任务（下次执行倒计时、已执行 / 已取消 / 已丢失）。输入框下方显示与 CLI 类似的「· 1 shell · ⏰ 1 个定时 ·」标记，另有跨会话汇总页面。"
