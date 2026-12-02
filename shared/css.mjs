@@ -17,25 +17,53 @@ export const CSS = String.raw`
   --bs-mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
   color-scheme: light dark;
 }
+:host(.bs-dock-mount) { display: inline-flex; align-items: center; line-height: 0; }
+:host(.bs-dock-mount[hidden]) { display: none; }
 * { box-sizing: border-box; }
 button { font: inherit; color: inherit; cursor: pointer; }
 :focus-visible { outline: 2px solid color-mix(in srgb, var(--bs-accent) 70%, transparent); outline-offset: 2px; }
 
 /* ---------- pill (CH Web composer dock) ---------- */
+/* Default: identical to CH Web's own composer stats pills (HostUsageDock) — no colours. */
 .bs-pill {
   display: inline-flex; align-items: center; gap: 6px;
-  margin: 2px 0 0; padding: 1px 10px;
-  border: 1px solid color-mix(in srgb, var(--bs-accent) 35%, transparent); border-radius: 999px;
-  background: color-mix(in srgb, var(--bs-accent) 10%, transparent);
-  font: 12px/18px var(--bs-mono); color: var(--bs-accent);
-  white-space: nowrap; pointer-events: auto;
+  box-sizing: border-box; margin: 0; padding: 1px 8px;
+  border: none; border-radius: 999px; background: transparent;
+  color: var(--dsw-alias-label-tertiary, var(--bs-muted));
+  font-family: inherit;
+  font-size: calc(var(--dsh-content-font-size-secondary, 13px) - 1px);
+  line-height: calc(20px + var(--dsh-content-font-delta-secondary, 0px));
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap; pointer-events: auto; cursor: pointer;
 }
-.bs-pill:hover { border-color: color-mix(in srgb, var(--bs-accent) 70%, transparent); background: color-mix(in srgb, var(--bs-accent) 18%, transparent); }
-.bs-pill .bs-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.bs-pill:hover, .bs-pill:focus-visible, .bs-pill[aria-expanded="true"] {
+  background: var(--dsw-alias-interactive-bg-hover, color-mix(in srgb, currentColor 10%, transparent));
+  color: var(--dsw-alias-label-secondary, var(--bs-text));
+}
+.bs-pill .bs-dot, .bs-pill .bs-status-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; box-shadow: none; }
 .bs-pill.is-running .bs-dot { animation: bs-pulse 1.6s ease-in-out infinite; }
-.bs-pill .bs-sep { color: var(--bs-muted); opacity: .8; }
-.bs-pill .bs-num { color: var(--bs-accent); font-weight: 600; }
-.bs-pill .bs-status { font-family: inherit; }
+.bs-pill .bs-sep { opacity: .7; }
+.bs-pill:not(.accent) .bs-num, .bs-pill:not(.accent) .bs-status { color: inherit; font: inherit; }
+.bs-pill .bs-ico { width: 14px; height: 14px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; margin-right: -2px; }
+
+/* Optional "accent" style (setting): theme accent + status colours. */
+.bs-pill.accent {
+  border: 1px solid color-mix(in srgb, var(--bs-accent) 35%, transparent);
+  background: color-mix(in srgb, var(--bs-accent) 10%, transparent);
+  color: var(--bs-accent); font-family: var(--bs-mono); font-size: 12px; line-height: 18px;
+}
+.bs-pill.accent:hover { border-color: color-mix(in srgb, var(--bs-accent) 70%, transparent); background: color-mix(in srgb, var(--bs-accent) 18%, transparent); color: var(--bs-accent); }
+.bs-pill.accent .bs-sep { color: var(--bs-muted); }
+.bs-pill.accent .bs-num { color: var(--bs-accent); font-weight: 600; }
+.bs-pill.accent .bs-status.running, .bs-pill.accent .bs-status.scheduled { color: var(--bs-accent); }
+.bs-pill.accent .bs-status.completed, .bs-pill.accent .bs-status.fired { color: var(--bs-ok); }
+.bs-pill.accent .bs-status.failed { color: var(--bs-danger); }
+.bs-pill.accent .bs-status.missed, .bs-pill.accent .bs-status.lost { color: var(--bs-warn); }
+.bs-pill.accent .bs-status.killed, .bs-pill.accent .bs-status.exited, .bs-pill.accent .bs-status.cancelled, .bs-pill.accent .bs-status.expired { color: var(--bs-muted); }
+.bs-pill.accent .bs-status-dot.completed, .bs-pill.accent .bs-status-dot.fired { background: var(--bs-ok); }
+.bs-pill.accent .bs-status-dot.failed { background: var(--bs-danger); }
+.bs-pill.accent .bs-status-dot.missed, .bs-pill.accent .bs-status-dot.lost { background: var(--bs-warn); }
+.bs-pill.accent .bs-status-dot.killed, .bs-pill.accent .bs-status-dot.exited, .bs-pill.accent .bs-status-dot.cancelled, .bs-pill.accent .bs-status-dot.expired { background: var(--bs-muted); }
 @keyframes bs-pulse { 0%, 100% { opacity: 1; } 50% { opacity: .25; } }
 @media (prefers-reduced-motion: reduce) { .bs-pill.is-running .bs-dot, .bs-status-dot.running { animation: none; } }
 

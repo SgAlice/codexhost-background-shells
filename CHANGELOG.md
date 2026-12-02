@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.2.2 — 2026-12-03
+
+- The composer pill now looks exactly like CH Web's own stats next to it by default: the same font, size and grey text colour, no background or border, and the same hover highlight. All colours are removed.
+- The clock and timer icons in the pill are now monochrome line icons, like the neighbouring stats icons, instead of colour emoji.
+- New setting **Pill style**: *Plain* (default) or *Accent colours* (the coloured look of 1.1.1).
+
 ## 1.2.1 — 2026-12-03
 
 - Shells that end with a signal exit code (129–159, for example 143 = SIGTERM) are now shown as **stopped** (grey, with the signal name when it is known) instead of **failed** (red). When a shell is stopped from outside (`kill`, a service restart, or the plugin's Stop button), Claude Code reports it as "failed with exit code 143/144", which made the list look full of errors. Real failures such as `exit 1` or `exit 128` stay red.

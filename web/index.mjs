@@ -113,21 +113,40 @@ export async function activate(api) {
     if (schedList.length) {
       if (parts.length) parts.push(sep());
       const n = pending.length || schedList.length;
-      const icon = (pending.length ? pending : schedList).every(isTimer) ? "⏱" : "⏰";
-      parts.push(h("span", { class: "bs-num", text: `${icon} ${t(n === 1 ? "pill.sched.one" : "pill.sched.many", { n })}` }));
+      const timerOnly = (pending.length ? pending : schedList).every(isTimer);
+      parts.push(icon(timerOnly ? "timer" : "clock"), h("span", { class: "bs-num", text: t(n === 1 ? "pill.sched.one" : "pill.sched.many", { n }) }));
       const next = pending.map(fireAt).filter(Boolean).sort((a, b) => a - b)[0];
       parts.push(sep());
       if (next) parts.push(h("span", { class: "bs-status scheduled", "data-countdown": new Date(next).toISOString(), text: countdownText(next) }));
       else parts.push(status(pending.length ? (isTimer(pending[0]) ? "running" : "scheduled") : schedList[0].status));
     }
     const active = running || pending.length;
-    u.pill.className = `bs-pill${active ? " is-running" : ""}`;
+    const accent = settings.pillStyle === "accent";
+    u.pill.className = `bs-pill${active ? " is-running" : ""}${accent ? " accent" : ""}`;
     u.pill.replaceChildren(
       active
         ? h("span", { class: "bs-dot" })
         : h("span", { class: `bs-status-dot ${latest?.status ?? "completed"}`, style: "width:6px;height:6px" }),
       ...parts,
     );
+  }
+
+  /** Monochrome line icons (like CH Web's own stats icons) instead of colour emoji. */
+  function icon(kind) {
+    const NS = "http://www.w3.org/2000/svg";
+    const svg = doc.createElementNS(NS, "svg");
+    svg.setAttribute("viewBox", "0 0 16 16");
+    svg.setAttribute("class", "bs-ico");
+    svg.setAttribute("aria-hidden", "true");
+    const paths = kind === "timer"
+      ? ["M8 15a5.5 5.5 0 1 0 0-11 5.5 5.5 0 0 0 0 11Z", "M8 6.5v3l1.8 1.2", "M6.5 1.5h3", "M8 1.5V4"]
+      : ["M8 14.5a6 6 0 1 0 0-12 6 6 0 0 0 0 12Z", "M8 5v3.5l2.2 1.4"];
+    for (const d of paths) {
+      const path = doc.createElementNS(NS, "path");
+      path.setAttribute("d", d);
+      svg.append(path);
+    }
+    return svg;
   }
 
   function isActive(s) {
