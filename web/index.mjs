@@ -5,6 +5,7 @@
 import { adoptCss } from "../shared/css.mjs";
 import { createShellBrowser, h } from "../shared/browser.mjs";
 import { documentLocale, translator } from "../shared/i18n.mjs";
+import { formatDuration } from "../shared/format.mjs";
 
 const RECENT_MS = 15 * 60 * 1000;
 const FAST_POLL_MS = 2000;
@@ -73,10 +74,12 @@ export async function activate(api) {
   function visibleShells() {
     const mode = settings.pill ?? "auto";
     if (mode === "always") return shells;
-    if (mode === "running") return shells.filter((s) => s.status === "running");
+    if (mode === "running") return shells.filter(isActive);
     const now = Date.now();
     return shells.filter(
-      (s) => s.status === "running" || now - (Date.parse(s.endedAt ?? s.startedAt ?? "") || 0) < RECENT_MS,
+      (s) =>
+        isActive(s) ||
+        now - (Date.parse(s.endedAt ?? s.nextFireAt ?? s.startedAt ?? "") || 0) < RECENT_MS,
     );
   }
 
@@ -91,21 +94,54 @@ export async function activate(api) {
     const u = ensureUi();
     if (!u) return;
     u.m.container.hidden = false;
-    const running = list.filter((s) => s.status === "running").length;
-    const n = running || list.length;
-    const label = t(n === 1 ? "pill.one" : "pill.many", { n });
+    const shellList = list.filter((s) => !s.kind || s.kind === "shell");
+    const schedList = list.filter((s) => s.kind && s.kind !== "shell");
+    const running = shellList.filter((s) => s.status === "running").length;
+    const pending = schedList.filter((s) => s.status === "scheduled");
     const latest = list[0];
-    u.pill.className = `bs-pill${running ? " is-running" : ""}`;
+    const parts = [];
+    if (shellList.length) {
+      const n = running || shellList.length;
+      parts.push(h("span", { text: t(n === 1 ? "pill.one" : "pill.many", { n }) }));
+      if (running) parts.push(h("span", { class: "bs-sep", text: `· ${t("pill.running")}` }));
+    }
+    if (schedList.length) {
+      if (parts.length) parts.push(h("span", { class: "bs-sep", text: "·" }));
+      const n = pending.length || schedList.length;
+      parts.push(h("span", { text: `⏰ ${t(n === 1 ? "pill.sched.one" : "pill.sched.many", { n })}` }));
+      const next = pending.map((s) => Date.parse(s.nextFireAt ?? "")).filter(Boolean).sort((a, b) => a - b)[0];
+      if (next) parts.push(h("span", { class: "bs-sep", "data-countdown": new Date(next).toISOString(), text: `· ${countdownText(next)}` }));
+      else if (!pending.length) parts.push(h("span", { class: "bs-sep", text: `· ${t(`status.${schedList[0].status}`)}` }));
+    }
+    const active = running || pending.length;
+    u.pill.className = `bs-pill${active ? " is-running" : ""}`;
     u.pill.replaceChildren(
       h("span", { class: "bs-sep", text: "·" }),
-      running
+      active
         ? h("span", { class: "bs-dot" })
         : h("span", { class: `bs-status-dot ${latest?.status ?? "completed"}`, style: "width:6px;height:6px" }),
-      h("span", { text: label }),
-      running ? h("span", { class: "bs-sep", text: `· ${t("pill.running")}` }) : null,
+      ...parts,
       h("span", { class: "bs-sep", text: "·" }),
     );
   }
+
+  function isActive(s) {
+    return s.status === "running" || s.status === "scheduled";
+  }
+
+  function countdownText(at) {
+    const ms = at - Date.now();
+    return ms > 1000 ? t("pill.next", { d: formatDuration(ms) }) : t("sched.now");
+  }
+
+  // Keep the pill's countdown ticking between polls.
+  const tickPill = () => {
+    if (signal.aborted) return;
+    const el = ui?.pill.querySelector("[data-countdown]");
+    if (el) el.textContent = `· ${countdownText(Date.parse(el.dataset.countdown))}`;
+    setTimeout(tickPill, 1000);
+  };
+  tickPill();
 
   async function poll() {
     clearTimeout(timer);
@@ -125,7 +161,7 @@ export async function activate(api) {
     }
     if (!usable) shells = [];
     render();
-    const fast = shells.some((s) => s.status === "running") || session?.running || browser;
+    const fast = shells.some(isActive) || session?.running || browser;
     timer = setTimeout(poll, fast ? FAST_POLL_MS : SLOW_POLL_MS);
   }
 

@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.1.0 — 2026-12-03
+
+- **Scheduled tasks**: prompts scheduled with `CronCreate` (one-shot and recurring) and `ScheduleWakeup` now appear next to background shells. Each one shows its schedule, the next run with a live countdown, when it fired, the 7-day expiry of recurring jobs, and whether the session's Claude process is still alive.
+- New statuses: *scheduled*, *fired*, *cancelled* (`CronDelete`), *expired*, *missed*, and *lost*. *Lost* means the session's Claude process has ended, so a session-only job will never fire.
+- The pill now reads like `· ⏰ 1 scheduled · next in 4m 12s ·`. The Desktop badge also counts scheduled tasks, and the page filter "Running" is now "Active".
+- The plugin is renamed to **Background Shells & Tasks**.
+
+
 ## 1.0.0 — 2026-12-02
 
 - First release.

@@ -61,7 +61,7 @@ export async function mount(root, api) {
       locale,
       layout: "split",
       params: () => ({ hours: f.hours }),
-      filter: f.running ? (s) => s.status === "running" : undefined,
+      filter: f.running ? (s) => s.status === "running" || s.status === "scheduled" : undefined,
       groupBySession: true,
       signal: api.signal,
     });

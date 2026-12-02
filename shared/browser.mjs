@@ -131,7 +131,32 @@ export function createShellBrowser(host, opts) {
         el.textContent = formatDuration(liveRuntime(s, fetched));
       }
     }
+    for (const el of root.querySelectorAll("[data-countdown]")) el.textContent = countdown(el.dataset.countdown);
     tickTimer = setTimeout(tick, TICK_MS);
+  }
+
+  function countdown(iso) {
+    const at = Date.parse(iso ?? "");
+    if (!at) return "—";
+    const ms = at - Date.now();
+    if (ms > 1000) return t("sched.in", { d: formatDuration(ms) });
+    if (ms > -60_000) return t("sched.now");
+    return t("sched.ago", { d: formatDuration(-ms) });
+  }
+
+  function isShell(s) {
+    return !s.kind || s.kind === "shell";
+  }
+
+  function kindLabel(s) {
+    if (s.kind === "wakeup") return t("kind.wakeup");
+    return t(s.recurring ? "kind.cron.recurring" : "kind.cron.once");
+  }
+
+  function scheduleLine(s) {
+    if (s.kind === "wakeup") return t("sched.wake", { d: formatDuration((s.delaySeconds ?? 0) * 1000) });
+    if (s.recurring) return t("sched.every", { cron: s.cron });
+    return t("sched.at", { time: formatClock(s.nextFireAt ?? s.firedAt?.[0] ?? s.endedAt, locale) });
   }
 
   // ----- rendering
@@ -142,7 +167,7 @@ export function createShellBrowser(host, opts) {
   }
 
   function renderList() {
-    const running = shells.filter((s) => s.status === "running").length;
+    const running = shells.filter((s) => s.status === "running" || s.status === "scheduled").length;
     listCount.textContent = shells.length ? `${running}/${shells.length}` : "";
     const scrollTop = listBody.scrollTop;
     listBody.replaceChildren();
@@ -160,6 +185,27 @@ export function createShellBrowser(host, opts) {
           const label = s.threadTitle || (s.cwd ? basename(s.cwd) : t("page.unknownSession", { id: s.sessionId.slice(0, 8) }));
           listBody.append(h("div", { class: "bs-group", title: s.cwd ?? "", text: label }));
         }
+      }
+      if (!isShell(s)) {
+        const live = s.status === "scheduled" && s.nextFireAt;
+        listBody.append(h(
+          "button",
+          {
+            class: `bs-row${s.key === selected ? " selected" : ""}`,
+            role: "option",
+            "aria-selected": s.key === selected ? "true" : "false",
+            "data-key": s.key,
+            title: s.prompt,
+            onclick: () => select(s.key, true),
+          },
+          h("span", { class: `bs-status-dot ${s.status}`, title: statusLabel(s) }),
+          h("span", { class: "bs-title", text: oneLine(s.prompt || s.reason || kindLabel(s), 90) }),
+          live
+            ? h("span", { class: "bs-time", "data-countdown": s.nextFireAt, text: countdown(s.nextFireAt) })
+            : h("span", { class: `bs-time bs-status ${s.status}`, text: statusLabel(s) }),
+          h("span", { class: "bs-sub", text: `${scheduleLine(s)} · ${kindLabel(s)}` }),
+        ));
+        continue;
       }
       const row = h(
         "button",
@@ -190,9 +236,53 @@ export function createShellBrowser(host, opts) {
       return;
     }
     const s = detail?.shell ?? shells.find((x) => x.key === selected) ?? null;
+    if (s && !isShell(s)) {
+      const shape = `${selected}|sched|${s.status}|${s.nextFireAt}|${(s.firedAt ?? []).length}|${s.sessionAlive}`;
+      if (!dv || dv.shape !== shape) buildScheduleDetail(s, shape);
+      return;
+    }
     const shape = `${selected}|${s ? s.status : "none"}|${armedStop ? 1 : 0}|${detail?.error ? 1 : 0}|${s?.stopRequested ? 1 : 0}`;
     if (!dv || dv.shape !== shape) buildDetail(s, shape);
     else updateDetail(s);
+  }
+
+  function detailHead(titleKey) {
+    return h(
+      "header",
+      { class: "bs-head" },
+      layout === "stack" ? h("button", { class: "bs-iconbtn", title: t("action.back"), text: "←", onclick: back }) : null,
+      h("h2", { text: t(titleKey) }),
+      layout === "stack" && opts.onClose ? h("button", { class: "bs-iconbtn", title: t("action.close"), text: "✕", onclick: () => opts.onClose() }) : null,
+    );
+  }
+
+  function buildScheduleDetail(s, shape) {
+    detailPane.replaceChildren(detailHead("detail.schedTitle"));
+    dv = { key: selected, shape };
+    const kv = h("dl", { class: "bs-kv" });
+    const row = (k, v, cls) => kv.append(h("dt", { text: `${t(k)}:` }), v instanceof Node ? v : h("dd", { class: cls, text: v }));
+    row("detail.status", h("dd", {}, h("span", { class: `bs-status ${s.status}`, text: statusLabel(s) })));
+    row("detail.type", `${kindLabel(s)} · ${t(s.durable ? "detail.durable" : "detail.sessionOnly")}`);
+    if (s.kind === "cron") row("detail.schedule", s.humanSchedule && s.humanSchedule !== s.cron ? `${s.cron}  (${s.humanSchedule})` : s.cron);
+    else row("detail.schedule", t("sched.wake", { d: formatDuration((s.delaySeconds ?? 0) * 1000) }));
+    if (s.nextFireAt && (s.status === "scheduled" || s.status === "missed")) {
+      row("detail.nextRun", h("dd", {}, h("span", { text: `${formatClock(s.nextFireAt, locale)}  ` }), h("span", { class: "bs-status scheduled", "data-countdown": s.nextFireAt, text: countdown(s.nextFireAt) })));
+    }
+    row("detail.fired", s.firedAt?.length ? s.firedAt.map((x) => formatClock(x, locale)).join(", ") : t("detail.never"), s.firedAt?.length ? "" : "muted");
+    row("detail.created", formatClock(s.startedAt, locale), "muted");
+    if (s.recurring && s.expiresAt) row("detail.expires", formatClock(s.expiresAt, locale), "muted");
+    if (s.reason) row("detail.reason", s.reason, "muted");
+    if (s.sessionAlive != null) row("detail.process", t(s.sessionAlive ? "detail.alive" : "detail.dead"), "muted");
+    if (s.cwd) row("detail.cwd", s.cwd, "muted");
+    row("detail.id", s.taskId, "muted");
+    const body = h("div", { class: "bs-detail" }, kv);
+    const note = s.status === "lost" ? "note.lost" : s.status === "missed" ? "note.missed" : s.status === "scheduled" ? (s.durable ? "note.durable" : "note.scheduled") : null;
+    if (note) body.append(h("div", { class: `bs-note-box ${s.status}`, text: t(note) }));
+    body.append(h("div", { class: "bs-out-head" }, h("span", { text: `${t("detail.prompt")}:` })));
+    body.append(h("pre", { class: "bs-out bs-prompt", tabindex: "0", text: s.prompt || "—" }));
+    body.append(h("div", { class: "bs-actions" }, h("button", { class: "bs-btn", text: t("action.copyPrompt"), onclick: (e) => copy(s.prompt, e.currentTarget) })));
+    detailPane.append(body);
+    if (layout === "stack") detailPane.append(h("div", { class: "bs-hint", text: t("detail.hintNoStop") }));
   }
 
   function buildDetail(s, shape) {
@@ -393,8 +483,8 @@ export function createShellBrowser(host, opts) {
   loadList().then(() => {
     // In the stack popover, jump straight into the only running shell like the CLI does.
     if (layout === "stack" && opts.autoOpenSingle) {
-      const running = shells.filter((s) => s.status === "running");
-      if (running.length === 1 && shells.length === 1) select(running[0].key, true);
+      const active = shells.filter((s) => s.status === "running" || s.status === "scheduled");
+      if (active.length === 1 && shells.length === 1) select(active[0].key, true);
     }
     if (!selected && shells.length && layout === "stack") {
       selected = shells[0].key;

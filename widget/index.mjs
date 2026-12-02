@@ -32,8 +32,12 @@ export async function mount(root, api) {
   function render() {
     const enabled = settings.desktopBadge !== false;
     badge.hidden = !enabled || (!running.length && !browser);
-    const n = running.length;
-    badge.replaceChildren(h("span", { class: "bs-dot" }), h("span", { text: t(n === 1 ? "pill.one" : "pill.many", { n }) }), h("span", { text: `· ${t("pill.running")}` }));
+    const shellsN = running.filter((s) => !s.kind || s.kind === "shell").length;
+    const schedN = running.length - shellsN;
+    const parts = [];
+    if (shellsN) parts.push(`${t(shellsN === 1 ? "pill.one" : "pill.many", { n: shellsN })} · ${t("pill.running")}`);
+    if (schedN) parts.push(`⏰ ${t(schedN === 1 ? "pill.sched.one" : "pill.sched.many", { n: schedN })}`);
+    badge.replaceChildren(h("span", { class: "bs-dot" }), h("span", { text: parts.join(" · ") }));
   }
 
   async function poll() {
@@ -41,7 +45,7 @@ export async function mount(root, api) {
     if (api.signal.aborted) return;
     try {
       const r = await api.backend.invoke("shells.list", { hours: 24 });
-      running = (r?.shells ?? []).filter((s) => s.status === "running");
+      running = (r?.shells ?? []).filter((s) => s.status === "running" || s.status === "scheduled");
     } catch {
       /* backend restarting */
     }
@@ -58,7 +62,7 @@ export async function mount(root, api) {
       locale: api.locale,
       layout: "stack",
       params: () => ({ hours: 24 * 30 }),
-      filter: (s) => s.status === "running" || Date.now() - (Date.parse(s.endedAt ?? "") || 0) < 15 * 60 * 1000,
+      filter: (s) => s.status === "running" || s.status === "scheduled" || Date.now() - (Date.parse(s.endedAt ?? "") || 0) < 15 * 60 * 1000,
       groupBySession: true,
       onClose: close,
       autoOpenSingle: true,

@@ -13,6 +13,7 @@ export const CSS = String.raw`
   --bs-danger: var(--cx-page-danger, var(--dsw-alias-state-error-primary, #e5534b));
   --bs-radius: var(--cx-page-radius, var(--dsw-radius-md, 10px));
   --bs-ok: light-dark(#1a7f37, #57ab5a);
+  --bs-warn: light-dark(#9a6700, #d4a72c);
   --bs-mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
   color-scheme: light dark;
 }
@@ -97,19 +98,30 @@ button { font: inherit; color: inherit; cursor: pointer; }
 .bs-row.selected { background: var(--bs-surface); border-left-color: var(--bs-accent); }
 .bs-row .bs-title { font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .bs-row .bs-sub { grid-column: 2 / 4; font: 11.5px var(--bs-mono); color: var(--bs-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.bs-row .bs-time { font: 11.5px var(--bs-mono); color: var(--bs-muted); }
+.bs-row .bs-time { font: 11.5px var(--bs-mono); color: var(--bs-muted); white-space: nowrap; }
+.bs-row .bs-time[data-countdown] { color: var(--bs-accent); }
 
 .bs-status-dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; background: var(--bs-muted); align-self: center; }
 .bs-status-dot.running { background: var(--bs-accent); animation: bs-pulse 1.6s ease-in-out infinite; }
 .bs-status-dot.completed { background: var(--bs-ok); }
 .bs-status-dot.failed { background: var(--bs-danger); }
-.bs-status-dot.killed, .bs-status-dot.exited { background: var(--bs-muted); }
+.bs-status-dot.killed, .bs-status-dot.exited, .bs-status-dot.cancelled, .bs-status-dot.expired { background: var(--bs-muted); }
+.bs-status-dot.scheduled { background: transparent; box-shadow: inset 0 0 0 2px var(--bs-accent); }
+.bs-status-dot.fired { background: var(--bs-ok); }
+.bs-status-dot.missed, .bs-status-dot.lost { background: var(--bs-warn); }
 
 .bs-status { font-family: var(--bs-mono); }
 .bs-status.running { color: var(--bs-accent); }
 .bs-status.completed { color: var(--bs-ok); }
 .bs-status.failed { color: var(--bs-danger); }
-.bs-status.killed, .bs-status.exited { color: var(--bs-muted); }
+.bs-status.killed, .bs-status.exited, .bs-status.cancelled, .bs-status.expired { color: var(--bs-muted); }
+.bs-status.scheduled { color: var(--bs-accent); }
+.bs-status.fired { color: var(--bs-ok); }
+.bs-status.missed, .bs-status.lost { color: var(--bs-warn); }
+.bs-note-box { margin: 10px 0 0; padding: 7px 10px; border-radius: 6px; font-size: 12px; line-height: 1.5;
+  border: 1px solid var(--bs-border); background: color-mix(in srgb, var(--bs-surface) 70%, transparent); color: var(--bs-muted); }
+.bs-note-box.lost, .bs-note-box.missed { color: var(--bs-warn); border-color: color-mix(in srgb, var(--bs-warn) 45%, var(--bs-border)); }
+.bs-out.bs-prompt { flex: none; min-height: 0; max-height: 16em; }
 
 /* ---------- details (CLI-like) ---------- */
 .bs-detail { display: flex; flex-direction: column; min-height: 0; flex: 1; padding: 10px 14px 0; }

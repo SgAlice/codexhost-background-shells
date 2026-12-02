@@ -68,6 +68,7 @@ function newFileState(file) {
     uses: new Map(),
     shells: new Map(),
     stops: new Map(),
+    schedules: new Map(), // "cron:<id>" | "wake:<toolUseId>" -> schedule
   };
 }
 
@@ -94,7 +95,17 @@ function handleLine(state, line) {
     line.includes('"name":"TaskStop"') ||
     line.includes('"name":"KillShell"') ||
     line.includes('"name":"KillBash"');
-  if (!hasBash && !hasBg && !hasNotify && !hasStop) return;
+  const hasSched =
+    line.includes('"name":"CronCreate"') ||
+    line.includes('"name":"CronDelete"') ||
+    line.includes('"name":"ScheduleWakeup"') ||
+    line.includes('"nextFireAt"');
+  // Possible scheduled-prompt fire: a queued prompt / plain user message while schedules exist.
+  const maybeFire =
+    state.schedules.size > 0 &&
+    (line.startsWith('{"type":"queue-operation"') || line.includes('"type":"queue-operation"') ||
+      (line.includes('"type":"user"') && !line.includes('"tool_result"')));
+  if (!hasBash && !hasBg && !hasNotify && !hasStop && !hasSched && !maybeFire) return;
   let d;
   try {
     d = JSON.parse(line);
@@ -119,6 +130,82 @@ function handleLine(state, line) {
       } else if (c.name === "TaskStop" || c.name === "KillShell" || c.name === "KillBash") {
         const id = c.input?.task_id ?? c.input?.shell_id ?? c.input?.id;
         if (id) state.stops.set(String(id), ts);
+      } else if (c.name === "CronCreate" && c.input) {
+        state.uses.set(c.id, { tool: "CronCreate", input: c.input, ts });
+      } else if (c.name === "CronDelete" && c.input?.id) {
+        const sc = state.schedules.get(`cron:${c.input.id}`);
+        if (sc && !sc.deletedAt) sc.deletedAt = ts;
+        else state.uses.set(c.id, { tool: "CronDelete", input: c.input, ts });
+      } else if (c.name === "ScheduleWakeup" && c.input) {
+        const i = c.input;
+        // A stop request ends the self-paced loop: cancel pending wake-ups.
+        if (i.stop) {
+          for (const sc of state.schedules.values())
+            if (sc.kind === "wakeup" && !sc.firedAt.length && !sc.deletedAt) sc.deletedAt = ts;
+          continue;
+        }
+        for (const sc of state.schedules.values())
+          if (sc.kind === "wakeup" && !sc.firedAt.length && !sc.deletedAt) sc.deletedAt = ts; // superseded
+        const delay = Math.min(3600, Math.max(60, Number(i.delaySeconds) || 60));
+        const created = Date.parse(ts ?? "") || Date.now();
+        state.schedules.set(`wake:${c.id}`, {
+          kind: "wakeup",
+          id: c.id,
+          prompt: String(i.prompt ?? ""),
+          reason: i.reason ? String(i.reason) : null,
+          cron: null,
+          recurring: false,
+          durable: false,
+          createdAt: ts,
+          nextFireAt: created + delay * 1000,
+          delaySeconds: delay,
+          firedAt: [],
+          deletedAt: null,
+        });
+      }
+    }
+  }
+
+  if (d.type === "user" && d.toolUseResult && d.toolUseResult.nextFireAt != null) {
+    const content = Array.isArray(d.message?.content) ? d.message.content : [];
+    const result = content.find((c) => c?.type === "tool_result");
+    const use = result && state.uses.get(result.tool_use_id);
+    const r = d.toolUseResult;
+    if (r.id && (!use || use.tool === "CronCreate")) {
+      const i = use?.input ?? {};
+      const recurring = typeof r.recurring === "boolean" ? r.recurring : i.recurring !== false;
+      state.schedules.set(`cron:${r.id}`, {
+        kind: "cron",
+        id: String(r.id),
+        prompt: String(i.prompt ?? ""),
+        reason: null,
+        cron: String(i.cron ?? r.humanSchedule ?? ""),
+        humanSchedule: r.humanSchedule ? String(r.humanSchedule) : null,
+        recurring,
+        durable: typeof r.durable === "boolean" ? r.durable : Boolean(i.durable),
+        createdAt: use?.ts ?? ts,
+        nextFireAt: Number(r.nextFireAt) || null,
+        firedAt: [],
+        deletedAt: null,
+      });
+    }
+  }
+
+  if (maybeFire && (d.type === "queue-operation" || d.type === "user")) {
+    const text = (d.type === "queue-operation"
+      ? (d.operation === "enqueue" ? String(d.content ?? "") : "")
+      : textOf(d.message?.content)
+    ).trim();
+    const at = Date.parse(ts ?? "") || 0;
+    if (text && at) {
+      for (const sc of state.schedules.values()) {
+        if (!sc.prompt || sc.deletedAt) continue;
+        if (text !== sc.prompt.trim() && !text.includes(sc.prompt.trim())) continue;
+        const created = Date.parse(sc.createdAt ?? "") || 0;
+        if (at < created + 5000) continue;
+        // The same fire is logged twice (queue-operation + user message): dedupe within 2 min.
+        if (sc.firedAt.some((f) => Math.abs(f - at) < 120_000)) continue;
+        sc.firedAt.push(at);
       }
     }
   }
@@ -446,8 +533,125 @@ function guessOutputFile(state, taskId) {
   return path.join("/tmp", `claude-${uid}`, cwdSlug(state.cwd), state.sessionId, "tasks", `${taskId}.output`);
 }
 
+// ---------------------------------------------------------------------------------------------
+// Scheduled prompts (CronCreate / ScheduleWakeup)
+
+const SEVEN_DAYS = 7 * 24 * 3600_000;
+
+function parseCronField(field, min, max) {
+  const set = new Set();
+  for (const part of String(field).split(",")) {
+    const m = /^(\*|\d+(?:-\d+)?)(?:\/(\d+))?$/.exec(part.trim());
+    if (!m) return null;
+    let lo = min;
+    let hi = max;
+    if (m[1] !== "*") {
+      const [a, b] = m[1].split("-").map(Number);
+      lo = a;
+      hi = b ?? (m[2] ? max : a);
+    }
+    const step = m[2] ? Number(m[2]) : 1;
+    if (!(step > 0) || lo < min || hi > max || lo > hi) return null;
+    for (let v = lo; v <= hi; v += step) set.add(v);
+  }
+  return set;
+}
+
+/** Next local-time match of a 5-field cron expression strictly after `fromMs`, or null. */
+export function cronNext(expr, fromMs) {
+  const f = String(expr ?? "").trim().split(/\s+/);
+  if (f.length !== 5) return null;
+  const minute = parseCronField(f[0], 0, 59);
+  const hour = parseCronField(f[1], 0, 23);
+  const dom = parseCronField(f[2], 1, 31);
+  const month = parseCronField(f[3], 1, 12);
+  const dowRaw = parseCronField(f[4], 0, 7);
+  if (!minute || !hour || !dom || !month || !dowRaw) return null;
+  const dow = new Set([...dowRaw].map((v) => (v === 7 ? 0 : v)));
+  const domStar = f[2].trim() === "*";
+  const dowStar = f[4].trim() === "*";
+  const dayOk = (d) => {
+    const a = dom.has(d.getDate());
+    const b = dow.has(d.getDay());
+    if (domStar && dowStar) return true;
+    if (domStar) return b;
+    if (dowStar) return a;
+    return a || b; // classic cron: either restricted day field may match
+  };
+  const d = new Date(fromMs);
+  d.setSeconds(0, 0);
+  d.setMinutes(d.getMinutes() + 1);
+  const limit = fromMs + 400 * 24 * 3600_000;
+  while (d.getTime() <= limit) {
+    if (!month.has(d.getMonth() + 1)) {
+      d.setMonth(d.getMonth() + 1, 1);
+      d.setHours(0, 0, 0, 0);
+      continue;
+    }
+    if (!dayOk(d)) {
+      d.setDate(d.getDate() + 1);
+      d.setHours(0, 0, 0, 0);
+      continue;
+    }
+    if (!hour.has(d.getHours())) {
+      d.setHours(d.getHours() + 1, 0, 0, 0);
+      continue;
+    }
+    if (!minute.has(d.getMinutes())) {
+      d.setMinutes(d.getMinutes() + 1, 0, 0);
+      continue;
+    }
+    return d.getTime();
+  }
+  return null;
+}
+
+let aliveCache = { at: 0, ids: null };
+
+/** Session ids of Claude Code processes currently running on this machine (null if unknown). */
+async function liveClaudeSessions() {
+  if (Date.now() - aliveCache.at < PROC_TTL_MS) return aliveCache.ids;
+  let ids = null;
+  if (process.platform !== "win32") {
+    const { error, stdout } = await run("ps", ["-axww", "-o", "command="]);
+    if (!error || stdout) {
+      ids = new Set();
+      for (const line of stdout.split("\n")) {
+        if (!/claude/i.test(line)) continue;
+        for (const m of line.matchAll(/--(?:session-id|resume)(?:=|\s+)([A-Za-z0-9._-]+)/g)) ids.add(m[1]);
+      }
+    }
+  }
+  aliveCache = { at: Date.now(), ids };
+  return ids;
+}
+
+function scheduleStatus(sc, alive, now) {
+  const created = Date.parse(sc.createdAt ?? "") || now;
+  const last = sc.firedAt.length ? Math.max(...sc.firedAt) : null;
+  let next = sc.nextFireAt ?? null;
+  let expiresAt = null;
+  if (sc.deletedAt) return { status: "cancelled", next: null, expiresAt, endedAt: sc.deletedAt };
+  if (!sc.recurring) {
+    if (last) return { status: "fired", next: null, expiresAt, endedAt: new Date(last).toISOString() };
+  } else {
+    expiresAt = created + SEVEN_DAYS;
+    if (now > expiresAt + 60_000) return { status: "expired", next: null, expiresAt, endedAt: new Date(expiresAt).toISOString() };
+    if (!next || next <= now || (last && next <= last)) {
+      const n = cronNext(sc.cron, Math.max(now, last ?? 0) - 1);
+      next = n && n <= expiresAt ? n : null;
+    }
+  }
+  // Session-only jobs live inside the Claude process; once it is gone they will never fire.
+  if (!sc.durable && alive === false)
+    return { status: "lost", next: null, expiresAt, endedAt: new Date(next ?? created).toISOString() };
+  if (!sc.recurring && next && now > next + 3 * 60_000) return { status: "missed", next, expiresAt, endedAt: null };
+  return { status: "scheduled", next, expiresAt, endedAt: null };
+}
+
 async function collect(states) {
   const raw = [];
+  const schedRaw = [];
   for (const state of states) {
     const mainSession = state.file.includes(`${path.sep}subagents${path.sep}`)
       ? path.basename(path.dirname(path.dirname(state.file)))
@@ -462,6 +666,7 @@ async function collect(states) {
         stopRequestedAt: state.stops.get(s.taskId) ?? null,
       });
     }
+    for (const sc of state.schedules.values()) schedRaw.push({ sc, sessionId: mainSession, cwd: state.cwd });
   }
   const pending = raw.filter((s) => !s.finishedAt && s.outputFile).map((s) => s.outputFile);
   const holders = await holdersFor(pending);
@@ -502,6 +707,7 @@ async function collect(states) {
     const endMs = endedAt ? Date.parse(endedAt) : status === "running" ? now : null;
     out.push({
       key: shellKey(s.sessionId, s.taskId),
+      kind: "shell",
       taskId: s.taskId,
       sessionId: s.sessionId,
       agentId: s.agentId ?? null,
@@ -522,9 +728,39 @@ async function collect(states) {
       stopRequested: Boolean(s.stopRequestedAt || stoppedHere.has(shellKey(s.sessionId, s.taskId))),
     });
   }
+  if (schedRaw.length) {
+    const live = await liveClaudeSessions();
+    for (const { sc, sessionId, cwd } of schedRaw) {
+      const alive = live ? live.has(sessionId) : null;
+      const st = scheduleStatus(sc, alive, now);
+      out.push({
+        key: `${sessionId}:${sc.kind === "cron" ? "cron" : "wake"}:${sc.id}`,
+        kind: sc.kind,
+        taskId: sc.id,
+        sessionId,
+        cwd: cwd ?? null,
+        prompt: sc.prompt,
+        reason: sc.reason ?? null,
+        cron: sc.cron,
+        humanSchedule: sc.humanSchedule ?? null,
+        recurring: sc.recurring,
+        durable: sc.durable,
+        delaySeconds: sc.delaySeconds ?? null,
+        status: st.status,
+        startedAt: sc.createdAt,
+        nextFireAt: st.next ? new Date(st.next).toISOString() : null,
+        expiresAt: st.expiresAt ? new Date(st.expiresAt).toISOString() : null,
+        firedAt: sc.firedAt.map((t) => new Date(t).toISOString()),
+        endedAt: st.endedAt,
+        sessionAlive: alive,
+        runtimeMs: null,
+      });
+    }
+  }
+  const active = (x) => (x.status === "running" || x.status === "scheduled" ? 0 : 1);
   out.sort((a, b) => {
-    const ra = a.status === "running" ? 0 : 1;
-    const rb = b.status === "running" ? 0 : 1;
+    const ra = active(a);
+    const rb = active(b);
     if (ra !== rb) return ra - rb;
     return (Date.parse(b.startedAt ?? "") || 0) - (Date.parse(a.startedAt ?? "") || 0);
   });
@@ -715,11 +951,11 @@ export async function activate(ctx) {
 
   async function findShell(key) {
     if (typeof key !== "string" || !key.includes(":")) throw new Error("Invalid shell key");
-    const [sessionId, taskId] = key.split(":");
-    if (!isUuidish(sessionId) || !isUuidish(taskId)) throw new Error("Invalid shell key");
+    const sessionId = key.slice(0, key.indexOf(":"));
+    if (!isUuidish(sessionId)) throw new Error("Invalid shell key");
     const states = await statesForSessions([sessionId], null);
     const shells = await collect(states);
-    const shell = shells.find((s) => s.taskId === taskId);
+    const shell = shells.find((s) => s.key === key);
     if (!shell) throw new Error("Shell not found");
     return shell;
   }

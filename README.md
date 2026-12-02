@@ -1,14 +1,16 @@
-# Background Shells · 后台 Shell 监视器
+# Background Shells & Tasks · 后台 Shell 与定时任务
 
-![Shell details](assets/preview-popover.png)
+![Background tasks](assets/preview-list.png)
 
 codexhost 插件（`manifestVersion: 2`）。Claude Code Agent 用 `run_in_background` 启动命令（或命令超过 2 分钟被转入后台）后，codexhost 会把这一轮显示为「已完成」，界面上看不到 Shell 仍在运行。本插件把 Claude Code CLI 的 `· 1 shell ·` 与「Shell details」视图带到 codexhost。
+
+从 1.1 起也显示 `CronCreate` / `ScheduleWakeup` 创建的**定时任务**：下次执行时间与倒计时、是否已执行、是否已取消，以及会话的 Claude 进程结束后任务是否已丢失（仅本会话的任务会随进程消失）。
 
 > A codexhost plugin that shows the background shells a Claude Code agent left running: a CLI-style `· 1 shell ·` pill under the composer, Shell details with live output and Stop, and a page listing shells across all sessions.
 
 | 入口 | 作用 |
 | --- | --- |
-| `web` | CH Web：当前会话输入框下方显示 `· N shells · 运行中 ·`，点击打开列表 → 详情（状态、运行时长、命令、实时输出、停止） |
+| `web` | CH Web：当前会话输入框下方显示 `· N shells · 运行中 · ⏰ N 个定时 · 4m 后执行 ·`，点击打开列表 → 详情（Shell：状态、运行时长、命令、实时输出、停止；定时任务：计划、倒计时、执行记录、提示词） |
 | `page` | Desktop / Web 独立页面：按会话分组列出所有后台 Shell，筛选「运行中 / 24 小时 / 7 天」 |
 | `widget` | 仅 Desktop：有 Shell 运行时在右下角显示标记（Web 由 `web` 入口负责，挂件不渲染） |
 | `backend` | 单实例 Node 后端：增量读取 `~/.claude/projects/**.jsonl`、读取 `/tmp/claude-<uid>/…/tasks/*.output`、用 `lsof` 判断是否运行、按进程组发送 `SIGTERM` 停止 |
@@ -48,6 +50,7 @@ gh release create v1.0.0 dist/background-shells-1.0.0.zip \
 ## 限制
 
 - 只支持 Claude Code 会话；Codex 会话暂不支持。
+- 定时任务的「已执行」通过会话记录中再次出现的提示词判断；`ScheduleWakeup` 若使用 `/loop` 哨兵提示词，可能显示为「未执行」。
 - 远程会话不可见（后端读取本机文件）。
 - Windows 无法判断运行状态和停止（没有 `lsof`）；Linux 使用 `/proc`。
 - 「停止」会向持有该 Shell 输出文件的进程组发送 `SIGTERM`。Claude Code 会把它报告为 `failed (exit 143/144)`，插件记住由自己停止的 Shell 并显示为「已停止」。
