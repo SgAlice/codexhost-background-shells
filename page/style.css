@@ -1,0 +1,4 @@
+/* Background Shells — page host. Component styles live in shared/css.mjs (adopted into a shadow
+   root); this only lets the page fill the host container. */
+:host, :root { display: block; }
+[data-cx-page], .bs-page-host { height: 100%; }

@@ -1,0 +1,213 @@
+// Background Shells — CH Web host injection.
+// Puts a CLI-style "· 1 shell ·" pill into the composer dock of the active conversation; clicking
+// it opens a popover with the session's background shells (list → details with live output).
+
+import { adoptCss } from "../shared/css.mjs";
+import { createShellBrowser, h } from "../shared/browser.mjs";
+import { documentLocale, translator } from "../shared/i18n.mjs";
+
+const RECENT_MS = 15 * 60 * 1000;
+const FAST_POLL_MS = 2000;
+const SLOW_POLL_MS = 6000;
+
+export async function activate(api) {
+  const doc = globalThis.document;
+  if (!doc) return undefined;
+  const t = translator(documentLocale());
+  const signal = api.signal;
+
+  let settings = {};
+  try {
+    settings = (await api.storage.get()) ?? {};
+  } catch {
+    /* defaults */
+  }
+  api.track(api.storage.onChange((v) => { settings = v ?? {}; schedule(0); }));
+
+  let session = api.session.getActive();
+  api.track(api.session.onChange((next) => {
+    const changed = next?.id !== session?.id;
+    session = next;
+    if (changed) {
+      shells = [];
+      closePopover(false);
+      render();
+    }
+    schedule(0);
+  }));
+
+  /** @type {null | { m: { container: HTMLElement, dispose(): void }, shadow: ShadowRoot, pill: HTMLButtonElement, popover: HTMLElement, dock: Element }} */
+  let ui = null;
+  let shells = [];
+  let browser = null;
+  let timer = 0;
+  let inflight = false;
+
+  function currentDock() {
+    return doc.querySelector('[data-cx-region="conversation"] [data-cx-region="composer-dock"]');
+  }
+
+  function ensureUi() {
+    const dock = currentDock();
+    if (ui && ui.m.container.isConnected && ui.dock === dock) return ui;
+    if (ui) {
+      const old = ui;
+      closePopover(false);
+      ui = null;
+      old.m.dispose();
+    }
+    if (!dock) return null;
+    const m = api.dom.mount("composer-dock", "append");
+    if (!m) return null;
+    m.container.classList.add("bs-dock-mount");
+    const shadow = m.container.attachShadow({ mode: "open" });
+    adoptCss(shadow);
+    const pill = h("button", { class: "bs-pill", type: "button", title: t("pill.title"), "aria-haspopup": "dialog", "aria-expanded": "false" });
+    pill.addEventListener("click", () => (browser ? closePopover() : openPopover()));
+    const popover = h("div", { class: "bs-popover", role: "dialog", "aria-label": t("list.title"), hidden: true });
+    shadow.append(pill, popover);
+    ui = { m, shadow, pill, popover, dock };
+    return ui;
+  }
+
+  function visibleShells() {
+    const mode = settings.pill ?? "auto";
+    if (mode === "always") return shells;
+    if (mode === "running") return shells.filter((s) => s.status === "running");
+    const now = Date.now();
+    return shells.filter(
+      (s) => s.status === "running" || now - (Date.parse(s.endedAt ?? s.startedAt ?? "") || 0) < RECENT_MS,
+    );
+  }
+
+  function render() {
+    const usable = session && !session.isBlank && !session.isRemote;
+    const list = usable ? visibleShells() : [];
+    const show = list.length > 0 || Boolean(browser);
+    if (!show) {
+      if (ui) ui.m.container.hidden = true;
+      return;
+    }
+    const u = ensureUi();
+    if (!u) return;
+    u.m.container.hidden = false;
+    const running = list.filter((s) => s.status === "running").length;
+    const n = running || list.length;
+    const label = t(n === 1 ? "pill.one" : "pill.many", { n });
+    const latest = list[0];
+    u.pill.className = `bs-pill${running ? " is-running" : ""}`;
+    u.pill.replaceChildren(
+      h("span", { class: "bs-sep", text: "·" }),
+      running
+        ? h("span", { class: "bs-dot" })
+        : h("span", { class: `bs-status-dot ${latest?.status ?? "completed"}`, style: "width:6px;height:6px" }),
+      h("span", { text: label }),
+      running ? h("span", { class: "bs-sep", text: `· ${t("pill.running")}` }) : null,
+      h("span", { class: "bs-sep", text: "·" }),
+    );
+  }
+
+  async function poll() {
+    clearTimeout(timer);
+    if (signal.aborted) return;
+    const usable = session && !session.isBlank && !session.isRemote;
+    if (usable && !inflight) {
+      inflight = true;
+      const id = session.id;
+      try {
+        const r = await api.backend.invoke("shells.list", { threadId: id, cwd: session.cwd ?? null });
+        if (session?.id === id) shells = r?.shells ?? [];
+      } catch {
+        /* backend restarting; keep the last state */
+      } finally {
+        inflight = false;
+      }
+    }
+    if (!usable) shells = [];
+    render();
+    const fast = shells.some((s) => s.status === "running") || session?.running || browser;
+    timer = setTimeout(poll, fast ? FAST_POLL_MS : SLOW_POLL_MS);
+  }
+
+  function schedule(ms) {
+    clearTimeout(timer);
+    timer = setTimeout(poll, ms);
+  }
+
+  // ----- popover
+  function placePopover() {
+    if (!ui || !browser) return;
+    const r = ui.pill.getBoundingClientRect();
+    const vw = globalThis.innerWidth;
+    const vh = globalThis.innerHeight;
+    const width = Math.min(680, vw - 24);
+    const left = Math.max(12, Math.min(vw - width - 12, r.left + r.width / 2 - width / 2));
+    const p = ui.popover;
+    p.style.left = `${left}px`;
+    p.style.width = `${width}px`;
+    const above = r.top - 12;
+    const below = vh - r.bottom - 12;
+    if (above >= 260 || above >= below) {
+      p.style.top = "";
+      p.style.bottom = `${vh - r.top + 8}px`;
+      p.style.maxHeight = `${Math.max(200, Math.min(640, above - 8))}px`;
+    } else {
+      p.style.bottom = "";
+      p.style.top = `${r.bottom + 8}px`;
+      p.style.maxHeight = `${Math.max(200, Math.min(640, below - 8))}px`;
+    }
+  }
+
+  function openPopover() {
+    const u = ensureUi();
+    if (!u || browser || !session) return;
+    const threadId = session.id;
+    const cwd = session.cwd ?? null;
+    u.popover.hidden = false;
+    u.pill.setAttribute("aria-expanded", "true");
+    browser = createShellBrowser(u.popover, {
+      invoke: (m, p) => api.backend.invoke(m, p),
+      t,
+      locale: documentLocale(),
+      layout: "stack",
+      params: () => ({ threadId, cwd }),
+      onClose: closePopover,
+      autoOpenSingle: true,
+      signal,
+    });
+    placePopover();
+    requestAnimationFrame(() => browser?.focus());
+    schedule(0);
+  }
+
+  function closePopover(rerender = true) {
+    if (!browser) return;
+    browser.destroy();
+    browser = null;
+    if (ui) {
+      ui.popover.hidden = true;
+      ui.pill.setAttribute("aria-expanded", "false");
+      if (ui.shadow.activeElement) ui.pill.focus({ preventScroll: true });
+    }
+    if (rerender) render();
+  }
+
+  const onPointerDown = (e) => {
+    if (!browser || !ui) return;
+    const path = e.composedPath();
+    if (path.includes(ui.popover) || path.includes(ui.pill)) return;
+    closePopover();
+  };
+  const onResize = () => placePopover();
+  doc.addEventListener("pointerdown", onPointerDown, { capture: true, signal });
+  globalThis.addEventListener("resize", onResize, { signal });
+
+  schedule(0);
+
+  return () => {
+    clearTimeout(timer);
+    closePopover(false);
+    ui?.m.dispose();
+    ui = null;
+  };
+}

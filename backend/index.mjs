@@ -1,0 +1,829 @@
+// Background Shells — shared Host backend (single instance, no dependencies).
+//
+// Claude Code records every Bash call in its transcript
+//   <claudeHome>/projects/<cwd-slug>/<sessionId>.jsonl
+// When a command is started with `run_in_background` (or is moved to the background after the
+// 2-minute timeout) the tool result carries `toolUseResult.backgroundTaskId`, and the live output
+// is streamed to  <tmp>/claude-<uid>/<cwd-slug>/<sessionId>/tasks/<taskId>.output.
+// Completion arrives later as a `<task-notification>` user message with a status and summary.
+//
+// This backend tails those transcripts incrementally, checks which output files are still held
+// open by a process (lsof / procfs) to decide "running", returns the tail of the output, and can
+// stop a shell by signalling the process group that owns its output file.
+
+import { execFile } from "node:child_process";
+import { mkdir, open, readdir, readFile, stat, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+
+const MAX_LINE_BYTES = 4 * 1024 * 1024; // skip absurdly long transcript lines
+const READ_CHUNK = 1024 * 1024;
+const DEFAULT_TAIL = 64 * 1024;
+const MAX_TAIL = 1024 * 1024;
+const GLOBAL_SCAN_TTL_MS = 4000;
+const PROC_TTL_MS = 1500;
+const THREAD_INDEX_TTL_MS = 30_000;
+
+/** Shells stopped from this plugin: "<sessionId>:<taskId>" -> ISO time. Claude Code reports them
+ * as "failed" (signal exit code), so remember them to show "killed" instead. */
+const stoppedHere = new Map();
+
+// ---------------------------------------------------------------------------------------------
+// Paths
+
+function expandHome(p) {
+  if (typeof p !== "string" || !p.trim()) return "";
+  const v = p.trim();
+  return v === "~" ? os.homedir() : v.startsWith("~/") ? path.join(os.homedir(), v.slice(2)) : v;
+}
+
+/** Claude Code turns a cwd into a directory name by replacing every non-alphanumeric char. */
+export function cwdSlug(cwd) {
+  return String(cwd).replace(/[^a-zA-Z0-9]/g, "-");
+}
+
+const isUuidish = (s) => typeof s === "string" && /^[A-Za-z0-9._-]{1,128}$/.test(s);
+
+// ---------------------------------------------------------------------------------------------
+// Transcript parsing (incremental)
+
+/** @type {Map<string, FileState>} */
+const files = new Map();
+
+/**
+ * @typedef {{ size: number, mtimeMs: number, offset: number, carry: Buffer | null,
+ *   sessionId: string, cwd: string | null, uses: Map<string, any>, shells: Map<string, any>,
+ *   stops: Map<string, string> }} FileState
+ */
+
+function newFileState(file) {
+  return {
+    file,
+    size: 0,
+    mtimeMs: 0,
+    offset: 0,
+    carry: null,
+    sessionId: path.basename(file, ".jsonl"),
+    cwd: null,
+    uses: new Map(),
+    shells: new Map(),
+    stops: new Map(),
+  };
+}
+
+const NOTIFY_RE = /<task-notification>([\s\S]*?)<\/task-notification>/g;
+const tag = (body, name) => {
+  const m = new RegExp(`<${name}>([\\s\\S]*?)</${name}>`).exec(body);
+  return m ? m[1].trim() : null;
+};
+const OUTPUT_PATH_RE = /Output is being written to:\s*(\S+?\.output)/;
+
+function textOf(content) {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content))
+    return content.map((c) => (typeof c === "string" ? c : (c?.text ?? ""))).join("\n");
+  return "";
+}
+
+function handleLine(state, line) {
+  // Cheap substring filters first: most transcript lines are irrelevant.
+  const hasBash = line.includes('"name":"Bash"');
+  const hasBg = line.includes('"backgroundTaskId"');
+  const hasNotify = line.includes("<task-notification>");
+  const hasStop =
+    line.includes('"name":"TaskStop"') ||
+    line.includes('"name":"KillShell"') ||
+    line.includes('"name":"KillBash"');
+  if (!hasBash && !hasBg && !hasNotify && !hasStop) return;
+  let d;
+  try {
+    d = JSON.parse(line);
+  } catch {
+    return;
+  }
+  if (d.cwd && !state.cwd) state.cwd = d.cwd;
+  const ts = typeof d.timestamp === "string" ? d.timestamp : null;
+
+  if (d.type === "assistant" && Array.isArray(d.message?.content)) {
+    for (const c of d.message.content) {
+      if (c?.type !== "tool_use") continue;
+      if (c.name === "Bash" && c.input) {
+        state.uses.set(c.id, {
+          command: String(c.input.command ?? ""),
+          description: c.input.description ? String(c.input.description) : null,
+          explicit: Boolean(c.input.run_in_background),
+          ts,
+          agentId: d.agentId ?? null,
+        });
+        if (state.uses.size > 5000) state.uses.delete(state.uses.keys().next().value);
+      } else if (c.name === "TaskStop" || c.name === "KillShell" || c.name === "KillBash") {
+        const id = c.input?.task_id ?? c.input?.shell_id ?? c.input?.id;
+        if (id) state.stops.set(String(id), ts);
+      }
+    }
+  }
+
+  if (hasBg && d.type === "user" && d.toolUseResult && d.toolUseResult.backgroundTaskId) {
+    const r = d.toolUseResult;
+    const taskId = String(r.backgroundTaskId);
+    const content = Array.isArray(d.message?.content) ? d.message.content : [];
+    const result = content.find((c) => c?.type === "tool_result");
+    const toolUseId = result?.tool_use_id ?? null;
+    const use = (toolUseId && state.uses.get(toolUseId)) || {};
+    const resultText = textOf(result?.content);
+    const outputFile = OUTPUT_PATH_RE.exec(resultText)?.[1] ?? null;
+    const prev = state.shells.get(taskId);
+    state.shells.set(taskId, {
+      ...prev,
+      taskId,
+      toolUseId,
+      command: use.command ?? prev?.command ?? "",
+      description: use.description ?? prev?.description ?? null,
+      startedAt: use.ts ?? ts,
+      backgroundedAt: ts,
+      timedOutAfterMs: typeof r.timedOutAfterMs === "number" ? r.timedOutAfterMs : null,
+      outputFile: outputFile ?? prev?.outputFile ?? null,
+      initialStdout: typeof r.stdout === "string" ? r.stdout.slice(-4096) : "",
+      agentId: use.agentId ?? d.agentId ?? null,
+    });
+  }
+
+  if (hasNotify && (d.type === "user" || d.type === "queue-operation")) {
+    const raw = d.type === "user" ? textOf(d.message?.content) : String(d.content ?? "");
+    for (const m of raw.matchAll(NOTIFY_RE)) {
+      const body = m[1];
+      const taskId = tag(body, "task-id");
+      if (!taskId) continue;
+      const summary = tag(body, "summary");
+      const exit = summary ? /exit code (-?\d+)/i.exec(summary) : null;
+      const prev = state.shells.get(taskId);
+      if (prev?.finishedAt) continue; // queue-operation and user copies are duplicates
+      state.shells.set(taskId, {
+        taskId,
+        command: "",
+        description: null,
+        startedAt: null,
+        ...prev,
+        finishedAt: ts,
+        notifiedStatus: tag(body, "status"),
+        summary,
+        exitCode: exit ? Number(exit[1]) : null,
+        outputFile: prev?.outputFile ?? tag(body, "output-file"),
+      });
+    }
+  }
+}
+
+async function refreshFile(file) {
+  let st;
+  try {
+    st = await stat(file);
+  } catch {
+    files.delete(file);
+    return null;
+  }
+  let state = files.get(file);
+  if (!state || st.size < state.offset) {
+    state = newFileState(file);
+    files.set(file, state);
+  }
+  if (st.size === state.offset) {
+    state.mtimeMs = st.mtimeMs;
+    return state;
+  }
+  const fh = await open(file, "r");
+  try {
+    let pos = state.offset;
+    while (pos < st.size) {
+      const len = Math.min(READ_CHUNK, st.size - pos);
+      const buf = Buffer.allocUnsafe(len);
+      const { bytesRead } = await fh.read(buf, 0, len, pos);
+      if (bytesRead <= 0) break;
+      pos += bytesRead;
+      let chunk = buf.subarray(0, bytesRead);
+      if (state.carry) {
+        chunk = Buffer.concat([state.carry, chunk]);
+        state.carry = null;
+      }
+      let start = 0;
+      for (;;) {
+        const nl = chunk.indexOf(10, start);
+        if (nl < 0) break;
+        if (nl - start <= MAX_LINE_BYTES) handleLine(state, chunk.toString("utf8", start, nl));
+        start = nl + 1;
+      }
+      const rest = chunk.subarray(start);
+      // Keep an incomplete trailing line for the next read (unless it is absurdly large).
+      state.carry = rest.length && rest.length <= MAX_LINE_BYTES ? Buffer.from(rest) : null;
+    }
+    state.offset = pos;
+    state.size = st.size;
+    state.mtimeMs = st.mtimeMs;
+  } finally {
+    await fh.close();
+  }
+  return state;
+}
+
+/** A session's main transcript plus any sub-agent transcripts. */
+async function sessionFiles(projectDir, sessionId) {
+  const out = [path.join(projectDir, `${sessionId}.jsonl`)];
+  try {
+    const sub = path.join(projectDir, sessionId, "subagents");
+    for (const name of await readdir(sub)) if (name.endsWith(".jsonl")) out.push(path.join(sub, name));
+  } catch {
+    /* no sub-agents */
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Process detection
+
+let procCache = { at: 0, key: "", map: new Map() };
+
+function run(cmd, args, timeout = 4000) {
+  return new Promise((resolve) => {
+    execFile(cmd, args, { timeout, maxBuffer: 8 * 1024 * 1024 }, (error, stdout) =>
+      resolve({ error, stdout: String(stdout ?? "") }),
+    );
+  });
+}
+
+/** Map<outputFile(realpath-ish), { pids:number[], pgids:number[], commands:string[] }> */
+async function holdersFor(paths) {
+  const existing = [];
+  for (const p of paths) {
+    try {
+      await stat(p);
+      existing.push(p);
+    } catch {
+      /* gone */
+    }
+  }
+  const key = existing.slice().sort().join("\n");
+  if (key === procCache.key && Date.now() - procCache.at < PROC_TTL_MS) return procCache.map;
+  const map = new Map();
+  if (existing.length) {
+    if (process.platform === "linux") await holdersLinux(existing, map);
+    else await holdersLsof(existing, map);
+  }
+  procCache = { at: Date.now(), key, map };
+  return map;
+}
+
+async function holdersLsof(existing, map) {
+  // -F p g c n : pid, pgid, command, name.  lsof exits 1 when some files aren't open; ignore.
+  const { stdout } = await run("lsof", ["-w", "-F", "pgcn", "--", ...existing]);
+  let cur = null;
+  const want = new Map(existing.map((p) => [normalize(p), p]));
+  for (const line of stdout.split("\n")) {
+    if (!line) continue;
+    const k = line[0];
+    const v = line.slice(1);
+    if (k === "p") cur = { pid: Number(v), pgid: null, cmd: "" };
+    else if (k === "g" && cur) cur.pgid = Number(v);
+    else if (k === "c" && cur) cur.cmd = v;
+    else if (k === "n" && cur) {
+      const orig = want.get(normalize(v));
+      if (!orig) continue;
+      const e = map.get(orig) ?? { pids: [], pgids: [], commands: [] };
+      if (!e.pids.includes(cur.pid)) e.pids.push(cur.pid);
+      if (cur.pgid && !e.pgids.includes(cur.pgid)) e.pgids.push(cur.pgid);
+      if (cur.cmd && !e.commands.includes(cur.cmd)) e.commands.push(cur.cmd);
+      map.set(orig, e);
+    }
+  }
+}
+
+async function holdersLinux(existing, map) {
+  const want = new Map(existing.map((p) => [normalize(p), p]));
+  let pids = [];
+  try {
+    pids = (await readdir("/proc")).filter((n) => /^\d+$/.test(n));
+  } catch {
+    return;
+  }
+  const { readlink } = await import("node:fs/promises");
+  for (const pid of pids) {
+    let fds;
+    try {
+      fds = await readdir(`/proc/${pid}/fd`);
+    } catch {
+      continue;
+    }
+    for (const fd of fds) {
+      let target;
+      try {
+        target = await readlink(`/proc/${pid}/fd/${fd}`);
+      } catch {
+        continue;
+      }
+      const orig = want.get(normalize(target));
+      if (!orig) continue;
+      let pgid = null;
+      let cmd = "";
+      try {
+        const s = await readFile(`/proc/${pid}/stat`, "utf8");
+        const after = s.slice(s.lastIndexOf(")") + 2).split(" ");
+        pgid = Number(after[2]);
+        cmd = s.slice(s.indexOf("(") + 1, s.lastIndexOf(")"));
+      } catch {
+        /* raced */
+      }
+      const e = map.get(orig) ?? { pids: [], pgids: [], commands: [] };
+      if (!e.pids.includes(Number(pid))) e.pids.push(Number(pid));
+      if (pgid && !e.pgids.includes(pgid)) e.pgids.push(pgid);
+      if (cmd && !e.commands.includes(cmd)) e.commands.push(cmd);
+      map.set(orig, e);
+    }
+  }
+}
+
+/** macOS reports /private/tmp for /tmp; compare without that prefix. */
+function normalize(p) {
+  return String(p).replace(/^\/private(?=\/(?:tmp|var)\/)/, "");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Thread ↔ native session mapping (codexhost mapping store)
+
+let threadIndex = { at: 0, byNative: new Map() };
+
+async function readThreadRecord(dataRoot, threadId) {
+  if (!isUuidish(threadId)) return null;
+  try {
+    return JSON.parse(await readFile(path.join(dataRoot, "mapping-store", "threads", `${threadId}.json`), "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+async function nativeSessionsForThread(dataRoot, threadId) {
+  const ids = new Set();
+  let cwd = null;
+  let title = null;
+  const rec = await readThreadRecord(dataRoot, threadId);
+  if (rec) {
+    cwd = rec.cwd ?? null;
+    title = rec.title ?? null;
+    const ref = rec.nativeSessionRef;
+    if (ref?.harnessId === "claude-code" && ref.nativeSessionId) ids.add(ref.nativeSessionId);
+    for (const t of rec.turnMappings ?? []) {
+      const n = t?.nativeTurnRef;
+      if (n?.harnessId === "claude-code" && n.nativeSessionId) ids.add(n.nativeSessionId);
+    }
+  }
+  try {
+    const sup = JSON.parse(
+      await readFile(path.join(dataRoot, "mapping-store", "superseded-sessions", "sessions.json"), "utf8"),
+    );
+    for (const s of sup.sessions ?? [])
+      if (s.hostThreadId === threadId && s.harnessId === "claude-code" && s.nativeSessionId) ids.add(s.nativeSessionId);
+  } catch {
+    /* optional */
+  }
+  return { ids: [...ids], cwd, title, harnessId: rec?.harnessId ?? null };
+}
+
+/** nativeSessionId -> { threadId, title } for labelling the global list. Cached. */
+async function buildThreadIndex(dataRoot, wanted) {
+  const missing = [...wanted].filter((id) => !threadIndex.byNative.has(id));
+  if (!missing.length && Date.now() - threadIndex.at < THREAD_INDEX_TTL_MS * 10) return threadIndex.byNative;
+  if (Date.now() - threadIndex.at < THREAD_INDEX_TTL_MS) return threadIndex.byNative;
+  const dir = path.join(dataRoot, "mapping-store", "threads");
+  const byNative = new Map();
+  let names = [];
+  try {
+    names = await readdir(dir);
+  } catch {
+    /* none */
+  }
+  // Sort newest first and stop once every wanted id is resolved.
+  const entries = [];
+  for (const n of names) {
+    if (!n.endsWith(".json")) continue;
+    try {
+      entries.push({ n, m: (await stat(path.join(dir, n))).mtimeMs });
+    } catch {
+      /* raced */
+    }
+  }
+  entries.sort((a, b) => b.m - a.m);
+  const need = new Set(wanted);
+  for (const { n } of entries) {
+    if (!need.size) break;
+    let rec;
+    try {
+      rec = JSON.parse(await readFile(path.join(dir, n), "utf8"));
+    } catch {
+      continue;
+    }
+    const info = { threadId: rec.hostThreadId ?? n.slice(0, -5), title: rec.title ?? null };
+    const ids = new Set();
+    if (rec.nativeSessionRef?.nativeSessionId) ids.add(rec.nativeSessionRef.nativeSessionId);
+    for (const t of rec.turnMappings ?? []) if (t?.nativeTurnRef?.nativeSessionId) ids.add(t.nativeTurnRef.nativeSessionId);
+    for (const id of ids) {
+      byNative.set(id, info);
+      need.delete(id);
+    }
+  }
+  for (const id of need) byNative.set(id, null);
+  threadIndex = { at: Date.now(), byNative };
+  return byNative;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Shell assembly
+
+function shellKey(sessionId, taskId) {
+  return `${sessionId}:${taskId}`;
+}
+
+function guessOutputFile(state, taskId) {
+  const uid = typeof process.getuid === "function" ? process.getuid() : null;
+  if (uid == null || !state.cwd) return null;
+  return path.join("/tmp", `claude-${uid}`, cwdSlug(state.cwd), state.sessionId, "tasks", `${taskId}.output`);
+}
+
+async function collect(states) {
+  const raw = [];
+  for (const state of states) {
+    const mainSession = state.file.includes(`${path.sep}subagents${path.sep}`)
+      ? path.basename(path.dirname(path.dirname(state.file)))
+      : state.sessionId;
+    for (const s of state.shells.values()) {
+      if (!s.startedAt && !s.backgroundedAt && !s.finishedAt) continue;
+      raw.push({
+        ...s,
+        sessionId: mainSession,
+        cwd: state.cwd,
+        outputFile: s.outputFile ?? guessOutputFile(state, s.taskId),
+        stopRequestedAt: state.stops.get(s.taskId) ?? null,
+      });
+    }
+  }
+  const pending = raw.filter((s) => !s.finishedAt && s.outputFile).map((s) => s.outputFile);
+  const holders = await holdersFor(pending);
+  const now = Date.now();
+  const out = [];
+  for (const s of raw) {
+    let status;
+    let endedAt = s.finishedAt ?? null;
+    let pids = [];
+    let outputSize = null;
+    let outputMtime = null;
+    if (s.outputFile) {
+      try {
+        const st = await stat(s.outputFile);
+        outputSize = st.size;
+        outputMtime = st.mtimeMs;
+      } catch {
+        /* cleaned up */
+      }
+    }
+    if (s.finishedAt) {
+      const n = (s.notifiedStatus ?? "").toLowerCase();
+      status = n === "completed" || n === "success" ? "completed" : n === "killed" || n === "stopped" ? "killed" : n === "failed" ? "failed" : n || "completed";
+      if (status === "failed" && (s.stopRequestedAt || stoppedHere.has(shellKey(s.sessionId, s.taskId)))) status = "killed";
+    } else {
+      const h = s.outputFile ? holders.get(s.outputFile) : null;
+      if (h && h.pids.length) {
+        status = "running";
+        pids = h.pids;
+      } else {
+        // Nobody holds the output file and no notification arrived: the shell exited while its
+        // Claude process wasn't around to report it (host restart, crash, interrupted session).
+        status = "exited";
+        endedAt = outputMtime ? new Date(outputMtime).toISOString() : (s.backgroundedAt ?? s.startedAt);
+      }
+    }
+    const startMs = Date.parse(s.startedAt ?? s.backgroundedAt ?? "") || null;
+    const endMs = endedAt ? Date.parse(endedAt) : status === "running" ? now : null;
+    out.push({
+      key: shellKey(s.sessionId, s.taskId),
+      taskId: s.taskId,
+      sessionId: s.sessionId,
+      agentId: s.agentId ?? null,
+      cwd: s.cwd ?? null,
+      command: s.command,
+      description: s.description,
+      status,
+      startedAt: s.startedAt ?? s.backgroundedAt ?? null,
+      backgroundedAt: s.backgroundedAt ?? null,
+      endedAt,
+      runtimeMs: startMs && endMs ? Math.max(0, endMs - startMs) : null,
+      timedOutAfterMs: s.timedOutAfterMs ?? null,
+      exitCode: s.exitCode ?? null,
+      summary: s.summary ?? null,
+      pids,
+      outputFile: s.outputFile,
+      outputSize,
+      stopRequested: Boolean(s.stopRequestedAt || stoppedHere.has(shellKey(s.sessionId, s.taskId))),
+    });
+  }
+  out.sort((a, b) => {
+    const ra = a.status === "running" ? 0 : 1;
+    const rb = b.status === "running" ? 0 : 1;
+    if (ra !== rb) return ra - rb;
+    return (Date.parse(b.startedAt ?? "") || 0) - (Date.parse(a.startedAt ?? "") || 0);
+  });
+  return out;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Output
+
+function stripAnsi(s) {
+  // CSI, OSC and lone ESC sequences.
+  return s
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
+    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "")
+    .replace(/\x1b[@-Z\\-_]/g, "");
+}
+
+/** Emulate carriage returns (progress bars) and backspaces like a terminal would, roughly. */
+export function renderTerminalText(s) {
+  const lines = stripAnsi(s).replace(/\r\n/g, "\n").split("\n");
+  return lines
+    .map((line) => {
+      let l = line;
+      if (l.includes("\r")) {
+        const parts = l.split("\r").filter((p, i, a) => p.length || i === a.length - 1);
+        let cur = "";
+        for (const p of parts) cur = p + cur.slice(p.length);
+        l = cur;
+      }
+      if (l.includes("\b")) {
+        const chars = [];
+        for (const ch of l) ch === "\b" ? chars.pop() : chars.push(ch);
+        l = chars.join("");
+      }
+      return l.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "");
+    })
+    .join("\n");
+}
+
+async function readTail(file, bytes) {
+  const st = await stat(file);
+  const start = Math.max(0, st.size - bytes);
+  const fh = await open(file, "r");
+  try {
+    const buf = Buffer.alloc(st.size - start);
+    const { bytesRead } = await fh.read(buf, 0, buf.length, start);
+    let text = buf.subarray(0, bytesRead).toString("utf8");
+    if (start > 0) {
+      const nl = text.indexOf("\n");
+      if (nl >= 0 && nl < 4096) text = text.slice(nl + 1);
+    }
+    return { size: st.size, truncated: start > 0, text: renderTerminalText(text) };
+  } finally {
+    await fh.close();
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Backend entry
+
+export async function activate(ctx) {
+  const dataRoot = expandHome(process.env.CODEXHOST_DATA_DIR) || path.resolve(ctx.dataDir, "..", "..");
+  const stoppedFile = path.join(ctx.dataDir, "stopped.json");
+  try {
+    for (const [k, v] of Object.entries(JSON.parse(await readFile(stoppedFile, "utf8")))) stoppedHere.set(k, v);
+  } catch {
+    /* first run */
+  }
+  async function saveStopped() {
+    const entries = [...stoppedHere.entries()].slice(-200);
+    try {
+      await mkdir(ctx.dataDir, { recursive: true });
+      await writeFile(stoppedFile, JSON.stringify(Object.fromEntries(entries)));
+    } catch {
+      /* best effort */
+    }
+  }
+
+  async function claudeHome() {
+    let fromSettings = "";
+    try {
+      fromSettings = expandHome((await ctx.readSettings())?.claudeConfigDir);
+    } catch {
+      /* defaults */
+    }
+    return fromSettings || expandHome(process.env.CLAUDE_CONFIG_DIR) || path.join(os.homedir(), ".claude");
+  }
+
+  async function projectsDir() {
+    return path.join(await claudeHome(), "projects");
+  }
+
+  /** Locate <projectDir> for a native session id, preferring the cwd slug. */
+  async function findProjectDir(root, sessionId, cwd) {
+    if (cwd) {
+      const guess = path.join(root, cwdSlug(cwd));
+      try {
+        await stat(path.join(guess, `${sessionId}.jsonl`));
+        return guess;
+      } catch {
+        /* fall back to scanning (long paths are truncated + hashed by Claude Code) */
+      }
+    }
+    let dirs = [];
+    try {
+      dirs = await readdir(root);
+    } catch {
+      return null;
+    }
+    for (const d of dirs) {
+      try {
+        await stat(path.join(root, d, `${sessionId}.jsonl`));
+        return path.join(root, d);
+      } catch {
+        /* next */
+      }
+    }
+    return null;
+  }
+
+  const projectDirCache = new Map();
+
+  async function statesForSessions(sessionIds, cwd) {
+    const root = await projectsDir();
+    const states = [];
+    for (const id of sessionIds) {
+      if (!isUuidish(id)) continue;
+      let dir = projectDirCache.get(id);
+      if (!dir) {
+        dir = await findProjectDir(root, id, cwd);
+        if (dir) projectDirCache.set(id, dir);
+      }
+      if (!dir) continue;
+      for (const f of await sessionFiles(dir, id)) {
+        const s = await refreshFile(f);
+        if (s) states.push(s);
+      }
+    }
+    return states;
+  }
+
+  let globalCache = { at: 0, hours: 0, states: [] };
+
+  async function statesForRecent(hours) {
+    if (globalCache.hours === hours && Date.now() - globalCache.at < GLOBAL_SCAN_TTL_MS) return globalCache.states;
+    const root = await projectsDir();
+    const since = Date.now() - hours * 3600_000;
+    const states = [];
+    let dirs = [];
+    try {
+      dirs = await readdir(root, { withFileTypes: true });
+    } catch {
+      return states;
+    }
+    for (const d of dirs) {
+      if (!d.isDirectory()) continue;
+      const dir = path.join(root, d.name);
+      let names = [];
+      try {
+        names = await readdir(dir);
+      } catch {
+        continue;
+      }
+      for (const n of names) {
+        if (!n.endsWith(".jsonl")) continue;
+        const f = path.join(dir, n);
+        let st;
+        try {
+          st = await stat(f);
+        } catch {
+          continue;
+        }
+        const known = files.get(f);
+        // Include recently written transcripts, and any transcript that still has unfinished shells.
+        const hasOpen = known && [...known.shells.values()].some((s) => !s.finishedAt);
+        if (st.mtimeMs < since && !hasOpen) continue;
+        const id = n.slice(0, -6);
+        projectDirCache.set(id, dir);
+        for (const sf of await sessionFiles(dir, id)) {
+          const s = await refreshFile(sf);
+          if (s) states.push(s);
+        }
+      }
+    }
+    globalCache = { at: Date.now(), hours, states };
+    return states;
+  }
+
+  async function findShell(key) {
+    if (typeof key !== "string" || !key.includes(":")) throw new Error("Invalid shell key");
+    const [sessionId, taskId] = key.split(":");
+    if (!isUuidish(sessionId) || !isUuidish(taskId)) throw new Error("Invalid shell key");
+    const states = await statesForSessions([sessionId], null);
+    const shells = await collect(states);
+    const shell = shells.find((s) => s.taskId === taskId);
+    if (!shell) throw new Error("Shell not found");
+    return shell;
+  }
+
+  ctx.handle("ping", async () => ({ pid: process.pid, claudeHome: await claudeHome(), dataRoot }));
+
+  /**
+   * params: { threadId?: string, cwd?: string, hours?: number }
+   *  - threadId: codexhost Thread id (resolved to Claude Code session ids via the mapping store)
+   *  - otherwise: every shell from transcripts touched within `hours` (default 24), plus any
+   *    still-unfinished shells.
+   */
+  ctx.handle("shells.list", async (params) => {
+    const p = params && typeof params === "object" ? params : {};
+    const now = Date.now();
+    if (typeof p.threadId === "string" && p.threadId) {
+      const { ids, cwd, harnessId } = await nativeSessionsForThread(dataRoot, p.threadId);
+      // Fresh web sessions may not be in the mapping store yet; the thread id might itself be a
+      // native id (e.g. imported sessions).
+      if (!ids.length && isUuidish(p.threadId)) ids.push(p.threadId);
+      const states = await statesForSessions(ids, cwd ?? p.cwd ?? null);
+      const shells = await collect(states);
+      return { now, scope: "thread", harnessId, sessionIds: ids, shells };
+    }
+    const hours = Math.min(24 * 30, Math.max(1, Number(p.hours) || 24));
+    const states = await statesForRecent(hours);
+    let shells = await collect(states);
+    const since = now - hours * 3600_000;
+    shells = shells.filter(
+      (s) => s.status === "running" || (Date.parse(s.endedAt ?? s.startedAt ?? "") || 0) >= since,
+    );
+    const index = await buildThreadIndex(dataRoot, new Set(shells.map((s) => s.sessionId)));
+    for (const s of shells) {
+      const info = index.get(s.sessionId);
+      s.threadId = info?.threadId ?? null;
+      s.threadTitle = info?.title ?? null;
+    }
+    return { now, scope: "all", hours, shells };
+  });
+
+  /** params: { key: "<sessionId>:<taskId>", tailBytes?: number } */
+  ctx.handle("shells.get", async (params) => {
+    const p = params && typeof params === "object" ? params : {};
+    const shell = await findShell(p.key);
+    const bytes = Math.min(MAX_TAIL, Math.max(1024, Number(p.tailBytes) || DEFAULT_TAIL));
+    let output = { size: 0, truncated: false, text: "", missing: true };
+    if (shell.outputFile) {
+      try {
+        output = { ...(await readTail(shell.outputFile, bytes)), missing: false };
+      } catch {
+        /* file cleaned up by the OS or Claude Code */
+      }
+    }
+    return { now: Date.now(), shell, output };
+  });
+
+  /** params: { key, force?: boolean } — signal the process group holding the shell's output. */
+  ctx.handle("shells.stop", async (params) => {
+    const p = params && typeof params === "object" ? params : {};
+    const shell = await findShell(p.key);
+    if (shell.status !== "running" || !shell.outputFile) return { ok: false, reason: "not-running" };
+    procCache.at = 0; // force a fresh look right before signalling
+    const holders = (await holdersFor([shell.outputFile])).get(shell.outputFile);
+    if (!holders?.pids.length) return { ok: false, reason: "not-running" };
+    const signal = p.force ? "SIGKILL" : "SIGTERM";
+    const own = new Set([process.pid, process.ppid]);
+    let ownPgid = null;
+    try {
+      // Never signal our own group.
+      ownPgid = Number((await run("ps", ["-o", "pgid=", "-p", String(process.pid)])).stdout.trim()) || null;
+    } catch {
+      /* ignore */
+    }
+    const sent = [];
+    for (const g of holders.pgids) {
+      if (!g || g <= 1 || g === ownPgid) continue;
+      try {
+        process.kill(-g, signal);
+        sent.push(`-${g}`);
+      } catch {
+        /* already gone */
+      }
+    }
+    if (!sent.length) {
+      for (const pid of holders.pids) {
+        if (own.has(pid)) continue;
+        try {
+          process.kill(pid, signal);
+          sent.push(String(pid));
+        } catch {
+          /* already gone */
+        }
+      }
+    }
+    procCache.at = 0;
+    if (sent.length) {
+      stoppedHere.set(shell.key, new Date().toISOString());
+      await saveStopped();
+    }
+    return { ok: sent.length > 0, signal, targets: sent };
+  });
+
+  return () => {
+    files.clear();
+    projectDirCache.clear();
+  };
+}
