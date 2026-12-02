@@ -523,6 +523,22 @@ async function buildThreadIndex(dataRoot, wanted) {
 // ---------------------------------------------------------------------------------------------
 // Shell assembly
 
+/**
+ * Seconds of a leading `sleep` (e.g. "sleep 300 && echo done", "sleep 5m; say hi"), or null.
+ * Such shells are timers: the agent waits for them to finish instead of scheduling a prompt.
+ */
+export function sleepSeconds(command) {
+  const m = /^\s*(?:\(\s*)?sleep((?:\s+\d+(?:\.\d+)?[smhd]?)+)\s*(?:$|[;&|)\n#])/.exec(String(command ?? ""));
+  if (!m) return null;
+  const mult = { s: 1, m: 60, h: 3600, d: 86400 };
+  let total = 0;
+  for (const part of m[1].trim().split(/\s+/)) {
+    const u = /[smhd]$/.test(part) ? part.slice(-1) : "s";
+    total += parseFloat(part) * mult[u];
+  }
+  return total > 0 ? total : null;
+}
+
 function shellKey(sessionId, taskId) {
   return `${sessionId}:${taskId}`;
 }
@@ -705,6 +721,10 @@ async function collect(states) {
     }
     const startMs = Date.parse(s.startedAt ?? s.backgroundedAt ?? "") || null;
     const endMs = endedAt ? Date.parse(endedAt) : status === "running" ? now : null;
+    const sleepFor = sleepSeconds(s.command);
+    const timer = sleepFor && startMs
+      ? { seconds: sleepFor, endsAt: new Date(startMs + sleepFor * 1000).toISOString() }
+      : null;
     out.push({
       key: shellKey(s.sessionId, s.taskId),
       kind: "shell",
@@ -726,6 +746,7 @@ async function collect(states) {
       outputFile: s.outputFile,
       outputSize,
       stopRequested: Boolean(s.stopRequestedAt || stoppedHere.has(shellKey(s.sessionId, s.taskId))),
+      timer,
     });
   }
   if (schedRaw.length) {

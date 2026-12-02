@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.2.0 — 2026-12-03
+
+- **Sleep timers**: background shells that start with `sleep N` (for example `sleep 300 && echo done` or `sleep 5m; …`) are shown as timers. They count as scheduled in the pill (`· ⏱ 1 scheduled · next in 3m 25s ·`), and the list and details show the end time with a live countdown. You can still stop them like any other shell.
+- Shorter durations: `5m` instead of `5m 0s`, and `2h` instead of `2h 0m`.
+
 ## 1.1.1 — 2026-12-03
 
 - The composer pill always has color now. Counts use the theme accent (blue in CH Web), and each status word uses its status color (running / scheduled blue, completed / fired green, failed red, cancelled grey). The pill also has a light accent background and border, so it stands out in the composer's stats bar. Before this fix, the whole pill turned grey when nothing was running.

@@ -2,6 +2,10 @@
 
 const STRINGS = {
   en: {
+    "kind.timer": "Timer (sleep)",
+    "sched.timer": "⏱ sleep {d}",
+    "detail.timer": "Timer",
+    "detail.timerEnds": "ends {time}",
     "list.title": "Background tasks",
     "pill.sched.one": "{n} scheduled",
     "pill.sched.many": "{n} scheduled",
@@ -92,6 +96,10 @@ const STRINGS = {
     "widget.title": "Background shells running",
   },
   "zh-CN": {
+    "kind.timer": "计时器（sleep）",
+    "sched.timer": "⏱ sleep {d}",
+    "detail.timer": "计时器",
+    "detail.timerEnds": "{time} 结束",
     "list.title": "后台任务",
     "pill.sched.one": "{n} 个定时",
     "pill.sched.many": "{n} 个定时",
@@ -182,6 +190,10 @@ const STRINGS = {
     "widget.title": "正在运行的后台 Shell",
   },
   ja: {
+    "kind.timer": "タイマー（sleep）",
+    "sched.timer": "⏱ sleep {d}",
+    "detail.timer": "タイマー",
+    "detail.timerEnds": "{time} に終了",
     "list.title": "バックグラウンドタスク",
     "pill.sched.one": "{n} 件の予定",
     "pill.sched.many": "{n} 件の予定",

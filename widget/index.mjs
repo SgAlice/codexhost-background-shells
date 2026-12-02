@@ -32,7 +32,7 @@ export async function mount(root, api) {
   function render() {
     const enabled = settings.desktopBadge !== false;
     badge.hidden = !enabled || (!running.length && !browser);
-    const shellsN = running.filter((s) => !s.kind || s.kind === "shell").length;
+    const shellsN = running.filter((s) => (!s.kind || s.kind === "shell") && !s.timer).length;
     const schedN = running.length - shellsN;
     const parts = [];
     if (shellsN) parts.push(`${t(shellsN === 1 ? "pill.one" : "pill.many", { n: shellsN })} · ${t("pill.running")}`);

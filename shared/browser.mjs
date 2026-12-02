@@ -219,8 +219,15 @@ export function createShellBrowser(host, opts) {
         },
         h("span", { class: `bs-status-dot ${s.status}`, title: statusLabel(s) }),
         h("span", { class: "bs-title", text: oneLine(s.description || s.command, 90) }),
-        h("span", { class: "bs-time", "data-runtime-key": s.key, "data-src": "list", text: formatDuration(liveRuntime(s, listFetchedAt)) }),
-        h("span", { class: "bs-sub", text: s.description ? oneLine(s.command, 160) : `${statusLabel(s)} · ${formatClock(s.startedAt, locale)}` }),
+        s.timer && s.status === "running"
+          ? h("span", { class: "bs-time", "data-countdown": s.timer.endsAt, text: countdown(s.timer.endsAt) })
+          : h("span", { class: "bs-time", "data-runtime-key": s.key, "data-src": "list", text: formatDuration(liveRuntime(s, listFetchedAt)) }),
+        h("span", {
+          class: "bs-sub",
+          text: s.timer
+            ? `${t("sched.timer", { d: formatDuration(s.timer.seconds * 1000) })} · ${t("kind.timer")} · ${s.status === "running" ? t("detail.timerEnds", { time: formatClock(s.timer.endsAt, locale) }) : statusLabel(s)}`
+            : s.description ? oneLine(s.command, 160) : `${statusLabel(s)} · ${formatClock(s.startedAt, locale)}`,
+        }),
       );
       listBody.append(row);
     }
@@ -314,6 +321,11 @@ export function createShellBrowser(host, opts) {
     const rt = h("dd", {}, dv.runtime);
     if (s.timedOutAfterMs) rt.append(h("span", { style: "color:var(--bs-muted)", text: `  (${t("detail.movedAfter", { d: formatDuration(s.timedOutAfterMs) })})` }));
     row("detail.runtime", rt);
+    if (s.timer) {
+      const dd = h("dd", {}, h("span", { text: `${t("sched.timer", { d: formatDuration(s.timer.seconds * 1000) })} · ${t("detail.timerEnds", { time: formatClock(s.timer.endsAt, locale) })}  ` }));
+      if (running) dd.append(h("span", { class: "bs-status scheduled", "data-countdown": s.timer.endsAt, text: countdown(s.timer.endsAt) }));
+      row("detail.timer", dd);
+    }
     row("detail.command", h("dd", {}, h("div", { class: "bs-cmd", text: s.command || "—" })));
     if (s.description) row("detail.description", s.description);
     row("detail.started", formatClock(s.startedAt, locale), "muted");

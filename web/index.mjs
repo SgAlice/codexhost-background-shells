@@ -94,10 +94,13 @@ export async function activate(api) {
     const u = ensureUi();
     if (!u) return;
     u.m.container.hidden = false;
-    const shellList = list.filter((s) => !s.kind || s.kind === "shell");
-    const schedList = list.filter((s) => s.kind && s.kind !== "shell");
+    // `sleep N` shells are timers: count them with scheduled tasks and show their countdown.
+    const isTimer = (s) => (!s.kind || s.kind === "shell") && Boolean(s.timer);
+    const shellList = list.filter((s) => (!s.kind || s.kind === "shell") && !s.timer);
+    const schedList = list.filter((s) => (s.kind && s.kind !== "shell") || isTimer(s));
     const running = shellList.filter((s) => s.status === "running").length;
-    const pending = schedList.filter((s) => s.status === "scheduled");
+    const pending = schedList.filter((s) => s.status === "scheduled" || (isTimer(s) && s.status === "running"));
+    const fireAt = (s) => Date.parse((isTimer(s) ? s.timer.endsAt : s.nextFireAt) ?? "");
     const latest = list[0];
     const parts = [];
     const sep = () => h("span", { class: "bs-sep", text: "·" });
@@ -110,11 +113,12 @@ export async function activate(api) {
     if (schedList.length) {
       if (parts.length) parts.push(sep());
       const n = pending.length || schedList.length;
-      parts.push(h("span", { class: "bs-num", text: `⏰ ${t(n === 1 ? "pill.sched.one" : "pill.sched.many", { n })}` }));
-      const next = pending.map((s) => Date.parse(s.nextFireAt ?? "")).filter(Boolean).sort((a, b) => a - b)[0];
+      const icon = (pending.length ? pending : schedList).every(isTimer) ? "⏱" : "⏰";
+      parts.push(h("span", { class: "bs-num", text: `${icon} ${t(n === 1 ? "pill.sched.one" : "pill.sched.many", { n })}` }));
+      const next = pending.map(fireAt).filter(Boolean).sort((a, b) => a - b)[0];
       parts.push(sep());
       if (next) parts.push(h("span", { class: "bs-status scheduled", "data-countdown": new Date(next).toISOString(), text: countdownText(next) }));
-      else parts.push(status(pending.length ? "scheduled" : schedList[0].status));
+      else parts.push(status(pending.length ? (isTimer(pending[0]) ? "running" : "scheduled") : schedList[0].status));
     }
     const active = running || pending.length;
     u.pill.className = `bs-pill${active ? " is-running" : ""}`;
