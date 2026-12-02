@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.2.4 — 2026-12-03
+
+- Fixed: shells that an agent stopped with `TaskStop` were shown as "exited (unreported)". Claude Code sends no completion notice for `TaskStop`; it only writes `[killed]` at the end of the output file. The plugin now reads that marker, and the `[exited with code N]` marker, so these shells show as **stopped**, **completed** or **failed**.
+- Clearer wording for shells whose result really is unknown: "ended (result unknown)" (zh-CN: 已结束（结果未知）, ja: 終了（結果不明）).
+
 ## 1.2.3 — 2026-12-03
 
 - Plain pill style: the status dot now stays grey in every state. Before this fix, it still turned red for failed shells (and could get a coloured ring for scheduled tasks). With the plain style, the pill never changes colour, whatever happens: errors, lost or missed schedules, and so on. Colours only appear if you choose *Accent colours*.

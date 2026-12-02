@@ -721,10 +721,20 @@ async function collect(states) {
         status = "running";
         pids = h.pids;
       } else {
-        // Nobody holds the output file and no notification arrived: the shell exited while its
-        // Claude process wasn't around to report it (host restart, crash, interrupted session).
-        status = "exited";
         endedAt = outputMtime ? new Date(outputMtime).toISOString() : (s.backgroundedAt ?? s.startedAt);
+        // No notification: Claude Code still appends a trailer to the output file when it reaps the
+        // shell — "[killed]" (TaskStop, which sends no notification) or "[exited with code N]".
+        const trailer = s.outputFile ? await readTrailer(s.outputFile) : null;
+        if (trailer?.killed || s.stopRequestedAt || stoppedHere.has(shellKey(s.sessionId, s.taskId))) {
+          status = "killed";
+        } else if (trailer && trailer.exitCode != null) {
+          s.exitCode = trailer.exitCode;
+          status = trailer.exitCode === 0 ? "completed" : trailer.exitCode > 128 && trailer.exitCode < 160 ? "killed" : "failed";
+        } else {
+          // Nobody holds the output file and nothing was reported: the shell ended while its
+          // Claude process wasn't around (host restart, crash, closed session).
+          status = "exited";
+        }
       }
     }
     const startMs = Date.parse(s.startedAt ?? s.backgroundedAt ?? "") || null;
@@ -799,6 +809,29 @@ async function collect(states) {
 
 // ---------------------------------------------------------------------------------------------
 // Output
+
+const TRAILER_RE = /\[(?:(killed)|exited with code (-?\d+))\]\s*$/;
+
+/** Claude Code's end-of-output marker, if present: { killed } or { exitCode }. */
+async function readTrailer(file) {
+  try {
+    const st = await stat(file);
+    const len = Math.min(st.size, 256);
+    if (!len) return null;
+    const fh = await open(file, "r");
+    try {
+      const buf = Buffer.alloc(len);
+      await fh.read(buf, 0, len, st.size - len);
+      const m = TRAILER_RE.exec(buf.toString("utf8"));
+      if (!m) return null;
+      return m[1] ? { killed: true } : { exitCode: Number(m[2]) };
+    } finally {
+      await fh.close();
+    }
+  } catch {
+    return null;
+  }
+}
 
 function stripAnsi(s) {
   // CSI, OSC and lone ESC sequences.
