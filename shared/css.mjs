@@ -41,6 +41,8 @@ button { font: inherit; color: inherit; cursor: pointer; }
   color: var(--dsw-alias-label-secondary, var(--bs-text));
 }
 .bs-pill .bs-dot, .bs-pill .bs-status-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; box-shadow: none; }
+/* Plain style never changes colour, whatever the status (failed, lost, missed, ...). */
+.bs-pill:not(.accent) .bs-status-dot[class] { background: currentColor; box-shadow: none; }
 .bs-pill.is-running .bs-dot { animation: bs-pulse 1.6s ease-in-out infinite; }
 .bs-pill .bs-sep { opacity: .7; }
 .bs-pill:not(.accent) .bs-num, .bs-pill:not(.accent) .bs-status { color: inherit; font: inherit; }

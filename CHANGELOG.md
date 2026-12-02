@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.2.3 — 2026-12-03
+
+- Plain pill style: the status dot now stays grey in every state. Before this fix, it still turned red for failed shells (and could get a coloured ring for scheduled tasks). With the plain style, the pill never changes colour, whatever happens: errors, lost or missed schedules, and so on. Colours only appear if you choose *Accent colours*.
+
 ## 1.2.2 — 2026-12-03
 
 - The composer pill now looks exactly like CH Web's own stats next to it by default: the same font, size and grey text colour, no background or border, and the same hover highlight. All colours are removed.
