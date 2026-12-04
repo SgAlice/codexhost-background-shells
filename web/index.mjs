@@ -113,7 +113,8 @@ export async function activate(api) {
     if (schedList.length) {
       if (parts.length) parts.push(sep());
       const n = pending.length || schedList.length;
-      const timerOnly = (pending.length ? pending : schedList).every(isTimer);
+      const isTimerIcon = (s) => isTimer(s) || s.kind === "timer";
+      const timerOnly = (pending.length ? pending : schedList).every(isTimerIcon);
       parts.push(icon(timerOnly ? "timer" : "clock"), h("span", { class: "bs-num", text: t(n === 1 ? "pill.sched.one" : "pill.sched.many", { n }) }));
       const next = pending.map(fireAt).filter(Boolean).sort((a, b) => a - b)[0];
       parts.push(sep());

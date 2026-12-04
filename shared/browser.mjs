@@ -150,11 +150,12 @@ export function createShellBrowser(host, opts) {
 
   function kindLabel(s) {
     if (s.kind === "wakeup") return t("kind.wakeup");
+    if (s.kind === "timer") return t("kind.timer");
     return t(s.recurring ? "kind.cron.recurring" : "kind.cron.once");
   }
 
   function scheduleLine(s) {
-    if (s.kind === "wakeup") return t("sched.wake", { d: formatDuration((s.delaySeconds ?? 0) * 1000) });
+    if (s.kind === "wakeup" || s.kind === "timer") return t("sched.wake", { d: formatDuration((s.delaySeconds ?? 0) * 1000) });
     if (s.recurring) return t("sched.every", { cron: s.cron });
     return t("sched.at", { time: formatClock(s.nextFireAt ?? s.firedAt?.[0] ?? s.endedAt, locale) });
   }
@@ -267,10 +268,12 @@ export function createShellBrowser(host, opts) {
   function buildScheduleDetail(s, shape) {
     detailPane.replaceChildren(detailHead("detail.schedTitle"));
     dv = { key: selected, shape };
+    const agent = s.harness === "antigravity" ? "Antigravity" : "Claude";
     const kv = h("dl", { class: "bs-kv" });
-    const row = (k, v, cls) => kv.append(h("dt", { text: `${t(k)}:` }), v instanceof Node ? v : h("dd", { class: cls, text: v }));
+    const row = (k, v, cls, vars) => kv.append(h("dt", { text: `${t(k, vars)}:` }), v instanceof Node ? v : h("dd", { class: cls, text: v }));
     row("detail.status", h("dd", {}, h("span", { class: `bs-status ${s.status}`, text: statusLabel(s) })));
-    row("detail.type", `${kindLabel(s)} · ${t(s.durable ? "detail.durable" : "detail.sessionOnly")}`);
+    const scopeKey = s.durable ? (s.harness === "antigravity" ? "detail.daemon" : "detail.durable") : "detail.sessionOnly";
+    row("detail.type", `${kindLabel(s)} · ${t(scopeKey)}`);
     if (s.kind === "cron") row("detail.schedule", s.humanSchedule && s.humanSchedule !== s.cron ? `${s.cron}  (${s.humanSchedule})` : s.cron);
     else row("detail.schedule", t("sched.wake", { d: formatDuration((s.delaySeconds ?? 0) * 1000) }));
     if (s.nextFireAt && (s.status === "scheduled" || s.status === "missed")) {
@@ -280,12 +283,12 @@ export function createShellBrowser(host, opts) {
     row("detail.created", formatClock(s.startedAt, locale), "muted");
     if (s.recurring && s.expiresAt) row("detail.expires", formatClock(s.expiresAt, locale), "muted");
     if (s.reason) row("detail.reason", s.reason, "muted");
-    if (s.sessionAlive != null) row("detail.process", t(s.sessionAlive ? "detail.alive" : "detail.dead"), "muted");
+    if (s.sessionAlive != null) row("detail.process", t(s.sessionAlive ? "detail.alive" : "detail.dead"), "muted", { agent });
     if (s.cwd) row("detail.cwd", s.cwd, "muted");
     row("detail.id", s.taskId, "muted");
     const body = h("div", { class: "bs-detail" }, kv);
     const note = s.status === "lost" ? "note.lost" : s.status === "missed" ? "note.missed" : s.status === "scheduled" ? (s.durable ? "note.durable" : "note.scheduled") : null;
-    if (note) body.append(h("div", { class: `bs-note-box ${s.status}`, text: t(note) }));
+    if (note) body.append(h("div", { class: `bs-note-box ${s.status}`, text: t(note, { agent }) }));
     body.append(h("div", { class: "bs-out-head" }, h("span", { text: `${t("detail.prompt")}:` })));
     body.append(h("pre", { class: "bs-out bs-prompt", tabindex: "0", text: s.prompt || "—" }));
     body.append(h("div", { class: "bs-actions" }, h("button", { class: "bs-btn", text: t("action.copyPrompt"), onclick: (e) => copy(s.prompt, e.currentTarget) })));

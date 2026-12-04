@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.5.0 — 2026-12-04
+
+- **Antigravity support**: background `run_command` shells and `schedule` tasks (one-shot timers and recurring crons) in CodexHost Antigravity sessions are now tracked alongside Claude Code sessions.
+  - Incrementally parses `~/.gemini/antigravity-cli/brain/<sessionId>/.system_generated/logs/transcript.jsonl` and reads live output from `.system_generated/tasks/task-*.log`.
+  - Detects live Antigravity sessions via open `conversations/<sessionId>.db` handles and matches running background commands to their isolated child shell process groups for live PIDs and safe Stop (`SIGTERM` to the command's own PGID without affecting `agy`).
+  - Recognizes `schedule` timers (`DurationSeconds`), recurring crons (`CronExpression`, `IsDaemon`, `MaxIterations`), `manage_task` cancellations, firing notifications, and server-restart notices.
+  - Adds an optional **Antigravity data folder** setting (`antigravityConfigDir`).
+
 ## 1.4.0 — 2026-12-03
 
 - Renamed to **Shell后台面板 / Shell Background Panel**. The extension ID stays `background-shells`, so existing installs update in place.

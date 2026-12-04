@@ -1,15 +1,20 @@
 // Background Shells — shared Host backend (single instance, no dependencies).
 //
-// Claude Code records every Bash call in its transcript
-//   <claudeHome>/projects/<cwd-slug>/<sessionId>.jsonl
-// When a command is started with `run_in_background` (or is moved to the background after the
-// 2-minute timeout) the tool result carries `toolUseResult.backgroundTaskId`, and the live output
-// is streamed to  <tmp>/claude-<uid>/<cwd-slug>/<sessionId>/tasks/<taskId>.output.
-// Completion arrives later as a `<task-notification>` user message with a status and summary.
+// Supports both Claude Code and Antigravity sessions in CodexHost:
 //
-// This backend tails those transcripts incrementally, checks which output files are still held
-// open by a process (lsof / procfs) to decide "running", returns the tail of the output, and can
-// stop a shell by signalling the process group that owns its output file.
+// 1) Claude Code: records every Bash call in
+//      <claudeHome>/projects/<cwd-slug>/<sessionId>.jsonl
+//    Background shells stream to <tmp>/claude-<uid>/<cwd-slug>/<sessionId>/tasks/<taskId>.output
+//    and complete with `<task-notification>` messages; schedules use CronCreate / ScheduleWakeup.
+//    Liveness is checked via open FDs on the output file (lsof / procfs).
+//
+// 2) Antigravity: records steps in
+//      <antigravityHome>/brain/<sessionId>/.system_generated/logs/transcript.jsonl
+//    Background `run_command` and `schedule` tasks write logs to
+//      <antigravityHome>/brain/<sessionId>/.system_generated/tasks/task-<step>.log
+//    and emit `<SYSTEM_MESSAGE>` notifications on completion, cancellation, or schedule fire.
+//    Live Antigravity sessions hold `<antigravityHome>/conversations/<sessionId>.db` open, and
+//    their background shell commands run as child shell processes in their own process group.
 
 import { execFile } from "node:child_process";
 import { mkdir, open, readdir, readFile, stat, writeFile } from "node:fs/promises";
@@ -56,19 +61,21 @@ const files = new Map();
  *   stops: Map<string, string> }} FileState
  */
 
-function newFileState(file) {
+function newFileState(file, harness = "claude-code", sessionId = null) {
   return {
     file,
+    harness,
     size: 0,
     mtimeMs: 0,
     offset: 0,
     carry: null,
-    sessionId: path.basename(file, ".jsonl"),
+    sessionId: sessionId ?? path.basename(file, ".jsonl"),
     cwd: null,
     uses: new Map(),
+    recentUses: [],
     shells: new Map(),
     stops: new Map(),
-    schedules: new Map(), // "cron:<id>" | "wake:<toolUseId>" -> schedule
+    schedules: new Map(), // "cron:<id>" | "wake:<toolUseId>" | "timer:<id>" -> schedule
   };
 }
 
@@ -261,7 +268,340 @@ function handleLine(state, line) {
   }
 }
 
-async function refreshFile(file) {
+// ---------------------------------------------------------------------------------------------
+// Antigravity transcript parsing (incremental)
+
+function parseAgyString(v) {
+  if (typeof v !== "string") return v == null ? "" : String(v);
+  if (v.startsWith('"')) {
+    try {
+      const parsed = JSON.parse(v);
+      if (typeof parsed === "string") return parsed;
+    } catch {
+      // Truncated JSON string in compact transcript: strip outer quotes and unescape common escapes.
+      return v
+        .slice(1, v.endsWith('"') ? -1 : undefined)
+        .replace(/\\n/g, "\n")
+        .replace(/\\r/g, "\r")
+        .replace(/\\t/g, "\t")
+        .replace(/\\"/g, '"')
+        .replace(/\\\\/g, "\\");
+    }
+  }
+  return v;
+}
+
+function parseAgyNumber(v) {
+  if (typeof v === "number" && Number.isFinite(v)) return v;
+  if (typeof v === "string") {
+    const n = Number(parseAgyString(v));
+    if (Number.isFinite(n)) return n;
+  }
+  return null;
+}
+
+function parseAgyBool(v) {
+  if (typeof v === "boolean") return v;
+  if (typeof v === "string") return parseAgyString(v).toLowerCase() === "true";
+  return false;
+}
+
+function shortAgyTaskId(raw) {
+  const s = String(raw ?? "").trim();
+  if (!s) return "";
+  const idx = s.lastIndexOf("/");
+  return idx >= 0 ? s.slice(idx + 1) : s;
+}
+
+function fileUrlToPath(raw) {
+  if (!raw) return null;
+  let s = String(raw).trim();
+  if (s.startsWith("file://")) {
+    try {
+      s = decodeURIComponent(new URL(s).pathname);
+    } catch {
+      s = s.slice(7);
+    }
+  }
+  return s || null;
+}
+
+function parseAgyDurationLabel(text) {
+  if (!text) return null;
+  let total = 0;
+  let matched = false;
+  for (const m of String(text).matchAll(/(\d+(?:\.\d+)?)\s*([smhd])/gi)) {
+    matched = true;
+    total += Number(m[1]) * UNIT[m[2].toLowerCase()];
+  }
+  return matched && total > 0 ? total : null;
+}
+
+function findAgySchedule(state, taskId) {
+  return state.schedules.get(`cron:${taskId}`) ?? state.schedules.get(`timer:${taskId}`) ?? null;
+}
+
+const AGY_BG_ID_RE = /^(?:Created At:[^\n]*\n)+Tool is running as a background task with task id:\s*([A-Za-z0-9._-]+\/task-\d+)(?:\r?\n|$)/;
+const AGY_BG_DESC_RE = /^Task Description:\s*(.+)$/m;
+const AGY_BG_LOG_RE = /^Task logs are available at:\s*(\S+)/m;
+const AGY_CANCELLED_RE = /^(?:(?:Created|Completed) At:[^\n]*\n)+Task "([A-Za-z0-9._-]+\/task-\d+)" cancelled\./;
+const AGY_MSG_RE = /\[Message\]\s+timestamp=(\S+)\s+sender=(\S+)\s+priority=\S+\s+content=([\s\S]*?)(?=\n\[Message\]\s+timestamp=|\n<\/SYSTEM_MESSAGE>|$)/g;
+
+function handleAgyLine(state, line) {
+  const hasPlanner = line.includes('"PLANNER_RESPONSE"') && line.includes('"tool_calls"');
+  const hasBg = line.includes("Tool is running as a background task with task id:");
+  const hasCancelled = line.includes('" cancelled.');
+  const hasSys = line.includes('"SYSTEM_MESSAGE"');
+  if (!hasPlanner && !hasBg && !hasCancelled && !hasSys) return;
+
+  let d;
+  try {
+    d = JSON.parse(line);
+  } catch {
+    return;
+  }
+  const ts = typeof d.created_at === "string" ? d.created_at : null;
+
+  if (d.type === "PLANNER_RESPONSE" && Array.isArray(d.tool_calls)) {
+    const baseStep = Number(d.step_index);
+    for (let i = 0; i < d.tool_calls.length; i++) {
+      const tc = d.tool_calls[i];
+      if (!tc || !tc.name) continue;
+      const targetStep = Number.isFinite(baseStep) ? baseStep + 1 + i : null;
+      const args = tc.args ?? {};
+      if (tc.name === "run_command") {
+        const entry = {
+          tool: "run_command",
+          command: parseAgyString(args.CommandLine),
+          description: parseAgyString(args.toolSummary) || null,
+          waitMs: parseAgyNumber(args.WaitMsBeforeAsync),
+          isDaemon: parseAgyBool(args.IsDaemon),
+          ts,
+        };
+        if (targetStep != null) state.uses.set(targetStep, entry);
+        state.recentUses.push(entry);
+        if (state.recentUses.length > 50) state.recentUses.shift();
+      } else if (tc.name === "schedule") {
+        const entry = {
+          tool: "schedule",
+          prompt: parseAgyString(args.Prompt),
+          durationSeconds: parseAgyNumber(args.DurationSeconds),
+          cron: parseAgyString(args.CronExpression) || null,
+          isDaemon: parseAgyBool(args.IsDaemon),
+          maxIterations: parseAgyNumber(args.MaxIterations),
+          ts,
+        };
+        if (targetStep != null) state.uses.set(targetStep, entry);
+        state.recentUses.push(entry);
+        if (state.recentUses.length > 50) state.recentUses.shift();
+      } else if (tc.name === "manage_task") {
+        const action = parseAgyString(args.Action);
+        const taskId = shortAgyTaskId(parseAgyString(args.TaskId));
+        if (action === "kill" && taskId) {
+          state.stops.set(taskId, ts);
+          const sc = findAgySchedule(state, taskId);
+          if (sc && !sc.deletedAt) sc.deletedAt = ts;
+        }
+      }
+    }
+    if (state.uses.size > 5000) {
+      for (const k of state.uses.keys()) {
+        state.uses.delete(k);
+        if (state.uses.size <= 4000) break;
+      }
+    }
+    return;
+  }
+
+  const content = typeof d.content === "string" ? d.content : "";
+
+  if (d.type === "GENERIC" && hasBg) {
+    const idMatch = AGY_BG_ID_RE.exec(content);
+    if (!idMatch) return;
+    const fullId = idMatch[1];
+    if (fullId.includes("/") && !fullId.startsWith(`${state.sessionId}/`)) return;
+    const taskId = shortAgyTaskId(fullId);
+    if (!/^task-\d+$/.test(taskId)) return;
+    const desc = AGY_BG_DESC_RE.exec(content)?.[1]?.trim() ?? "";
+    const logUrl = AGY_BG_LOG_RE.exec(content)?.[1] ?? null;
+    const outputFile = fileUrlToPath(logUrl);
+
+    let use = Number.isFinite(Number(d.step_index)) ? state.uses.get(Number(d.step_index)) : null;
+    if (!use && desc) {
+      // Fallback if step_index shifted: match the most recent matching tool call.
+      for (let i = state.recentUses.length - 1; i >= 0; i--) {
+        const u = state.recentUses[i];
+        if (u.tool === "run_command" && u.command && (u.command === desc || u.command.startsWith(desc))) {
+          use = u;
+          break;
+        }
+        if (u.tool === "schedule" && u.prompt && desc.includes(u.prompt.slice(0, 40))) {
+          use = u;
+          break;
+        }
+      }
+    }
+
+    const looksSchedule = use?.tool === "schedule" || (!use && /^(?:Timer|Cron):\s*/.test(desc));
+    if (looksSchedule) {
+      const isCron = Boolean(use?.cron) || desc.startsWith("Cron:");
+      const created = Date.parse(use?.ts ?? ts ?? "") || Date.now();
+      if (isCron) {
+        const cron = use?.cron || (/^Cron:\s*([^,]+)/.exec(desc)?.[1]?.trim() ?? "");
+        const prompt = use?.prompt || (/,\s*Prompt:\s*(.+)$/.exec(desc)?.[1]?.trim() ?? "");
+        const prev = state.schedules.get(`cron:${taskId}`);
+        state.schedules.set(`cron:${taskId}`, {
+          kind: "cron",
+          harness: "antigravity",
+          id: taskId,
+          prompt,
+          reason: null,
+          cron,
+          humanSchedule: null,
+          recurring: true,
+          durable: Boolean(use?.isDaemon),
+          maxIterations: use?.maxIterations ?? null,
+          createdAt: use?.ts ?? ts,
+          nextFireAt: cronNext(cron, created),
+          firedAt: prev?.firedAt ?? [],
+          deletedAt: prev?.deletedAt ?? state.stops.get(taskId) ?? null,
+          lostAt: prev?.lostAt ?? null,
+        });
+      } else {
+        const delaySeconds =
+          use?.durationSeconds ||
+          parseAgyDurationLabel(/^Timer:\s*([^,]+)/.exec(desc)?.[1]) ||
+          0;
+        const prompt = use?.prompt || (/,\s*Prompt:\s*(.+)$/.exec(desc)?.[1]?.trim() ?? "");
+        const prev = state.schedules.get(`timer:${taskId}`);
+        state.schedules.set(`timer:${taskId}`, {
+          kind: "timer",
+          harness: "antigravity",
+          id: taskId,
+          prompt,
+          reason: null,
+          cron: null,
+          humanSchedule: null,
+          recurring: false,
+          durable: false,
+          delaySeconds,
+          createdAt: use?.ts ?? ts,
+          nextFireAt: delaySeconds > 0 ? created + delaySeconds * 1000 : null,
+          firedAt: prev?.firedAt ?? [],
+          deletedAt: prev?.deletedAt ?? state.stops.get(taskId) ?? null,
+          lostAt: prev?.lostAt ?? null,
+        });
+      }
+      return;
+    }
+
+    // Only treat `run_command` (or untyped non-schedule commands) as background shells.
+    if (use && use.tool !== "run_command") return;
+    const prev = state.shells.get(taskId);
+    const command = use?.command || desc || prev?.command || "";
+    state.shells.set(taskId, {
+      ...prev,
+      taskId,
+      harness: "antigravity",
+      command,
+      description: use?.description ?? prev?.description ?? null,
+      startedAt: use?.ts ?? prev?.startedAt ?? ts,
+      backgroundedAt: ts,
+      timedOutAfterMs: !use?.isDaemon && use?.waitMs >= 5000 ? use.waitMs : null,
+      outputFile: outputFile ?? prev?.outputFile ?? null,
+      initialStdout: "",
+      agentId: null,
+    });
+    return;
+  }
+
+  if (d.type === "GENERIC" && hasCancelled) {
+    const m = AGY_CANCELLED_RE.exec(content);
+    if (m && (!m[1].includes("/") || m[1].startsWith(`${state.sessionId}/`))) {
+      const taskId = shortAgyTaskId(m[1]);
+      if (/^task-\d+$/.test(taskId)) {
+        state.stops.set(taskId, ts);
+        const sc = findAgySchedule(state, taskId);
+        if (sc && !sc.deletedAt) sc.deletedAt = ts;
+      }
+    }
+    return;
+  }
+
+  if (d.type === "SYSTEM_MESSAGE" && content) {
+    for (const m of content.matchAll(AGY_MSG_RE)) {
+      const msgTs = m[1] || ts;
+      const sender = m[2] || "";
+      const body = (m[3] || "").trim();
+
+      if (body.includes("All your subagents and background tasks have been stopped due to server restart.")) {
+        for (const s of state.shells.values()) {
+          if (!s.finishedAt) {
+            s.finishedAt = msgTs;
+            s.notifiedStatus = "killed";
+            s.summary = "Stopped due to server restart";
+          }
+        }
+        for (const sc of state.schedules.values()) {
+          if (!sc.deletedAt && !sc.durable && !sc.lostAt && (sc.recurring || !sc.firedAt.length)) {
+            sc.lostAt = msgTs;
+          }
+        }
+        continue;
+      }
+
+      if (!sender.includes("/task-")) continue;
+      const taskId = shortAgyTaskId(sender);
+      if (!taskId) continue;
+
+      if (/^Task id "[^"]+" finished with result:/i.test(body)) {
+        const exit = /Command exited with code (-?\d+)/i.exec(body);
+        const exitCode = exit ? Number(exit[1]) : null;
+        const logMatch = /^Log:\s*(\S+)/m.exec(body);
+        const firstResultLine = body.split("\n").slice(1).find((l) => l.trim())?.trim() ?? null;
+        const prev = state.shells.get(taskId);
+        if (prev && !prev.finishedAt) {
+          state.shells.set(taskId, {
+            ...prev,
+            finishedAt: msgTs,
+            exitCode,
+            notifiedStatus: exitCode === 0 ? "completed" : exitCode != null ? "failed" : "completed",
+            summary: firstResultLine,
+            outputFile: prev.outputFile ?? fileUrlToPath(logMatch?.[1]),
+          });
+        }
+        continue;
+      }
+
+      if (/^Task id "[^"]+" was canceled with result:/i.test(body)) {
+        const prev = state.shells.get(taskId);
+        if (prev && !prev.finishedAt) {
+          state.shells.set(taskId, {
+            ...prev,
+            finishedAt: msgTs,
+            notifiedStatus: "killed",
+            summary: "Cancelled",
+          });
+        }
+        const sc = findAgySchedule(state, taskId);
+        if (sc && !sc.deletedAt) sc.deletedAt = msgTs;
+        continue;
+      }
+
+      if (/^Background command is still running after \d+s:/i.test(body)) {
+        continue;
+      }
+
+      const sc = findAgySchedule(state, taskId);
+      if (sc && !sc.deletedAt) {
+        const at = Date.parse(msgTs ?? "") || Date.now();
+        if (!sc.firedAt.some((f) => Math.abs(f - at) < 2000)) sc.firedAt.push(at);
+      }
+    }
+  }
+}
+
+async function refreshFile(file, harness = "claude-code", sessionId = null) {
   let st;
   try {
     st = await stat(file);
@@ -271,7 +611,7 @@ async function refreshFile(file) {
   }
   let state = files.get(file);
   if (!state || st.size < state.offset) {
-    state = newFileState(file);
+    state = newFileState(file, harness, sessionId);
     files.set(file, state);
   }
   if (st.size === state.offset) {
@@ -296,7 +636,11 @@ async function refreshFile(file) {
       for (;;) {
         const nl = chunk.indexOf(10, start);
         if (nl < 0) break;
-        if (nl - start <= MAX_LINE_BYTES) handleLine(state, chunk.toString("utf8", start, nl));
+        if (nl - start <= MAX_LINE_BYTES) {
+          const line = chunk.toString("utf8", start, nl);
+          if (state.harness === "antigravity") handleAgyLine(state, line);
+          else handleLine(state, line);
+        }
         start = nl + 1;
       }
       const rest = chunk.subarray(start);
@@ -446,8 +790,18 @@ async function readThreadRecord(dataRoot, threadId) {
   }
 }
 
+const SUPPORTED_HARNESSES = new Set(["claude-code", "antigravity"]);
+
 async function nativeSessionsForThread(dataRoot, threadId) {
-  const ids = new Set();
+  const seen = new Set();
+  const sessions = [];
+  const add = (harness, id) => {
+    if (!SUPPORTED_HARNESSES.has(harness) || !id) return;
+    const k = `${harness}:${id}`;
+    if (seen.has(k)) return;
+    seen.add(k);
+    sessions.push({ harness, id });
+  };
   let cwd = null;
   let title = null;
   const rec = await readThreadRecord(dataRoot, threadId);
@@ -455,10 +809,10 @@ async function nativeSessionsForThread(dataRoot, threadId) {
     cwd = rec.cwd ?? null;
     title = rec.title ?? null;
     const ref = rec.nativeSessionRef;
-    if (ref?.harnessId === "claude-code" && ref.nativeSessionId) ids.add(ref.nativeSessionId);
+    add(ref?.harnessId, ref?.nativeSessionId);
     for (const t of rec.turnMappings ?? []) {
       const n = t?.nativeTurnRef;
-      if (n?.harnessId === "claude-code" && n.nativeSessionId) ids.add(n.nativeSessionId);
+      add(n?.harnessId, n?.nativeSessionId);
     }
   }
   try {
@@ -466,11 +820,17 @@ async function nativeSessionsForThread(dataRoot, threadId) {
       await readFile(path.join(dataRoot, "mapping-store", "superseded-sessions", "sessions.json"), "utf8"),
     );
     for (const s of sup.sessions ?? [])
-      if (s.hostThreadId === threadId && s.harnessId === "claude-code" && s.nativeSessionId) ids.add(s.nativeSessionId);
+      if (s.hostThreadId === threadId) add(s.harnessId, s.nativeSessionId);
   } catch {
     /* optional */
   }
-  return { ids: [...ids], cwd, title, harnessId: rec?.harnessId ?? null };
+  return {
+    sessions,
+    ids: sessions.map((s) => s.id),
+    cwd,
+    title,
+    harnessId: rec?.harnessId ?? null,
+  };
 }
 
 /** nativeSessionId -> { threadId, title } for labelling the global list. Cached. */
@@ -506,7 +866,12 @@ async function buildThreadIndex(dataRoot, wanted) {
     } catch {
       continue;
     }
-    const info = { threadId: rec.hostThreadId ?? n.slice(0, -5), title: rec.title ?? null };
+    const info = {
+      threadId: rec.hostThreadId ?? n.slice(0, -5),
+      title: rec.title ?? null,
+      cwd: rec.cwd ?? null,
+      harnessId: rec.harnessId ?? null,
+    };
     const ids = new Set();
     if (rec.nativeSessionRef?.nativeSessionId) ids.add(rec.nativeSessionRef.nativeSessionId);
     for (const t of rec.turnMappings ?? []) if (t?.nativeTurnRef?.nativeSessionId) ids.add(t.nativeTurnRef.nativeSessionId);
@@ -605,7 +970,11 @@ function shellKey(sessionId, taskId) {
   return `${sessionId}:${taskId}`;
 }
 
-function guessOutputFile(state, taskId) {
+function guessOutputFile(state, taskId, agyHome = null) {
+  if (state.harness === "antigravity") {
+    if (!agyHome) return null;
+    return path.join(agyHome, "brain", state.sessionId, ".system_generated", "tasks", `${taskId}.log`);
+  }
   const uid = typeof process.getuid === "function" ? process.getuid() : null;
   if (uid == null || !state.cwd) return null;
   return path.join("/tmp", `claude-${uid}`, cwdSlug(state.cwd), state.sessionId, "tasks", `${taskId}.output`);
@@ -704,50 +1073,205 @@ async function liveClaudeSessions() {
   return ids;
 }
 
+let psTableCache = { at: 0, rows: null };
+
+async function listProcesses() {
+  if (Date.now() - psTableCache.at < PROC_TTL_MS && psTableCache.rows) return psTableCache.rows;
+  let rows = null;
+  if (process.platform !== "win32") {
+    const { error, stdout } = await run("ps", ["-axww", "-o", "pid=,ppid=,pgid=,command="]);
+    if (!error || stdout) {
+      rows = [];
+      for (const line of stdout.split("\n")) {
+        const m = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+([\s\S]+)$/.exec(line);
+        if (!m) continue;
+        rows.push({ pid: Number(m[1]), ppid: Number(m[2]), pgid: Number(m[3]), command: m[4] });
+      }
+    }
+  }
+  psTableCache = { at: Date.now(), rows };
+  return rows;
+}
+
+/** Normalize shell command text so `ps` output (where macOS encodes `\n` as `\012`) matches transcript commands. */
+function normCmd(s) {
+  return String(s ?? "")
+    .replace(/\\012/g, " ")
+    .replace(/\\015/g, " ")
+    .replace(/[\r\n\t]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+const AGY_SHELL_PREFIX_RE = /^(?:\/\S+\/)?(?:zsh|bash|sh|dash|fish)\s+(?:-\w+\s+)*-c\s+/;
+
+/**
+ * Resolve live Antigravity `agy` processes holding `<agyHome>/conversations/<sessionId>.db`.
+ * Returns Map<sessionId, { pids: number[], pgids: number[] }> (or null if platform unsupported).
+ */
+async function liveAgySessions(agyHome, sessionIds) {
+  if (!agyHome || !sessionIds.length) return new Map();
+  if (process.platform === "win32") return null;
+  const dbPaths = new Map();
+  for (const id of sessionIds) {
+    if (!isUuidish(id)) continue;
+    dbPaths.set(path.join(agyHome, "conversations", `${id}.db`), id);
+  }
+  const holders = await holdersFor([...dbPaths.keys()]);
+  const out = new Map();
+  for (const [dbPath, id] of dbPaths) {
+    const h = holders.get(dbPath);
+    if (h?.pids?.length) out.set(id, { pids: h.pids, pgids: h.pgids ?? [] });
+  }
+  return out;
+}
+
+/**
+ * Match unfinished Antigravity background shells to their live child shell process groups.
+ * Each Antigravity `run_command` runs as a child of the session's `agy` process in its own PGID
+ * (`pgid !== agyPgid`), so signalling `-pgid` stops only that command without touching `agy`.
+ */
+async function agyShellHolders(agyHome, agyShells, liveMap = null) {
+  const result = new Map(); // shellKey -> { pids, pgids, agyPids, agyPgids }
+  if (!agyShells.length || process.platform === "win32") return result;
+  const sids = [...new Set(agyShells.map((s) => s.sessionId))];
+  const live = liveMap ?? (await liveAgySessions(agyHome, sids));
+  if (!live || !live.size) return result;
+  const rows = await listProcesses();
+  if (!rows) return result;
+
+  const byPgid = new Map();
+  for (const r of rows) {
+    let list = byPgid.get(r.pgid);
+    if (!list) {
+      list = [];
+      byPgid.set(r.pgid, list);
+    }
+    list.push(r.pid);
+  }
+
+  // Group candidate child shell processes per session (ordered by PID so duplicates match deterministically).
+  const bySession = new Map();
+  for (const [sid, info] of live) {
+    const agyPidSet = new Set(info.pids);
+    const agyPgidSet = new Set([...info.pgids, ...info.pids]);
+    const children = [];
+    for (const r of rows) {
+      if (!agyPidSet.has(r.ppid)) continue;
+      if (agyPgidSet.has(r.pgid)) continue; // skip MCP / helper children sharing agy's own PGID
+      if (!AGY_SHELL_PREFIX_RE.test(r.command)) continue;
+      const body = normCmd(r.command.replace(AGY_SHELL_PREFIX_RE, ""));
+      children.push({
+        pid: r.pid,
+        pgid: r.pgid,
+        body,
+        groupPids: byPgid.get(r.pgid) ?? [r.pid],
+        used: false,
+      });
+    }
+    children.sort((a, b) => a.pid - b.pid);
+    bySession.set(sid, { children, agyPids: agyPidSet, agyPgids: agyPgidSet });
+  }
+
+  // Sort shells oldest-first so identical commands pair in start order.
+  const ordered = [...agyShells].sort(
+    (a, b) => (Date.parse(a.startedAt ?? a.backgroundedAt ?? "") || 0) - (Date.parse(b.startedAt ?? b.backgroundedAt ?? "") || 0),
+  );
+  for (const s of ordered) {
+    const sess = bySession.get(s.sessionId);
+    if (!sess) continue;
+    const want = normCmd(s.command);
+    if (!want) continue;
+    // Match exact normalized command, or prefix when `ps` or compact transcript truncated a very long command.
+    const wantPrefix = want.slice(0, 120);
+    const hit =
+      sess.children.find((c) => !c.used && c.body === want) ??
+      sess.children.find(
+        (c) =>
+          !c.used &&
+          wantPrefix.length >= 8 &&
+          (c.body.startsWith(wantPrefix) || (c.body.length >= 8 && want.startsWith(c.body))),
+      );
+    if (hit) {
+      hit.used = true;
+      result.set(shellKey(s.sessionId, s.taskId), {
+        pids: hit.groupPids,
+        pgids: [hit.pgid],
+        agyPids: sess.agyPids,
+        agyPgids: sess.agyPgids,
+      });
+    }
+  }
+  return result;
+}
+
 function scheduleStatus(sc, alive, now) {
   const created = Date.parse(sc.createdAt ?? "") || now;
   const last = sc.firedAt.length ? Math.max(...sc.firedAt) : null;
   let next = sc.nextFireAt ?? null;
   let expiresAt = null;
   if (sc.deletedAt) return { status: "cancelled", next: null, expiresAt, endedAt: sc.deletedAt };
+  if (sc.lostAt) return { status: "lost", next: null, expiresAt, endedAt: sc.lostAt };
   if (!sc.recurring) {
     if (last) return { status: "fired", next: null, expiresAt, endedAt: new Date(last).toISOString() };
   } else {
-    expiresAt = created + SEVEN_DAYS;
-    if (now > expiresAt + 60_000) return { status: "expired", next: null, expiresAt, endedAt: new Date(expiresAt).toISOString() };
+    if (sc.maxIterations && sc.firedAt.length >= sc.maxIterations) {
+      return { status: "fired", next: null, expiresAt, endedAt: last ? new Date(last).toISOString() : null };
+    }
+    if (sc.harness !== "antigravity") {
+      expiresAt = created + SEVEN_DAYS;
+      if (now > expiresAt + 60_000) return { status: "expired", next: null, expiresAt, endedAt: new Date(expiresAt).toISOString() };
+    }
     if (!next || next <= now || (last && next <= last)) {
       const n = cronNext(sc.cron, Math.max(now, last ?? 0) - 1);
-      next = n && n <= expiresAt ? n : null;
+      next = n && (!expiresAt || n <= expiresAt) ? n : null;
     }
   }
-  // Session-only jobs live inside the Claude process; once it is gone they will never fire.
+  // Session-only jobs live inside the agent process; once it is gone they will never fire.
   if (!sc.durable && alive === false)
     return { status: "lost", next: null, expiresAt, endedAt: new Date(next ?? created).toISOString() };
   if (!sc.recurring && next && now > next + 3 * 60_000) return { status: "missed", next, expiresAt, endedAt: null };
   return { status: "scheduled", next, expiresAt, endedAt: null };
 }
 
-async function collect(states) {
+async function collect(states, agyHome = null) {
   const raw = [];
   const schedRaw = [];
   for (const state of states) {
-    const mainSession = state.file.includes(`${path.sep}subagents${path.sep}`)
-      ? path.basename(path.dirname(path.dirname(state.file)))
-      : state.sessionId;
+    const harness = state.harness ?? "claude-code";
+    const mainSession =
+      harness === "claude-code" && state.file.includes(`${path.sep}subagents${path.sep}`)
+        ? path.basename(path.dirname(path.dirname(state.file)))
+        : state.sessionId;
     for (const s of state.shells.values()) {
       if (!s.startedAt && !s.backgroundedAt && !s.finishedAt) continue;
       raw.push({
         ...s,
+        harness,
         sessionId: mainSession,
         cwd: state.cwd,
-        outputFile: s.outputFile ?? guessOutputFile(state, s.taskId),
+        outputFile: s.outputFile ?? guessOutputFile(state, s.taskId, agyHome),
         stopRequestedAt: state.stops.get(s.taskId) ?? null,
       });
     }
-    for (const sc of state.schedules.values()) schedRaw.push({ sc, sessionId: mainSession, cwd: state.cwd });
+    for (const sc of state.schedules.values())
+      schedRaw.push({ sc, harness, sessionId: mainSession, cwd: state.cwd });
   }
-  const pending = raw.filter((s) => !s.finishedAt && s.outputFile).map((s) => s.outputFile);
-  const holders = await holdersFor(pending);
+  const claudePending = raw
+    .filter((s) => s.harness !== "antigravity" && !s.finishedAt && s.outputFile)
+    .map((s) => s.outputFile);
+  const agyPending = raw.filter((s) => s.harness === "antigravity" && !s.finishedAt);
+  const agySessionIdsNeeded = [
+    ...new Set([
+      ...agyPending.map((s) => s.sessionId),
+      ...schedRaw.filter((x) => x.harness === "antigravity").map((x) => x.sessionId),
+    ]),
+  ];
+  const [holders, agyLive] = await Promise.all([
+    holdersFor(claudePending),
+    agySessionIdsNeeded.length ? liveAgySessions(agyHome, agySessionIdsNeeded) : Promise.resolve(new Map()),
+  ]);
+  const agyHolders = agyPending.length ? await agyShellHolders(agyHome, agyPending, agyLive) : new Map();
   const now = Date.now();
   const out = [];
   for (const s of raw) {
@@ -772,6 +1296,16 @@ async function collect(states) {
       // Exit codes 129-159 mean "terminated by a signal" (143 = SIGTERM, 137 = SIGKILL, ...):
       // someone stopped the shell; that is not a failure of the command itself.
       if (status === "failed" && s.exitCode > 128 && s.exitCode < 160) status = "killed";
+    } else if (s.harness === "antigravity") {
+      const h = agyHolders.get(shellKey(s.sessionId, s.taskId));
+      if (h && h.pids.length) {
+        status = "running";
+        pids = h.pids;
+      } else {
+        endedAt = outputMtime ? new Date(outputMtime).toISOString() : (s.backgroundedAt ?? s.startedAt);
+        if (s.stopRequestedAt || stoppedHere.has(shellKey(s.sessionId, s.taskId))) status = "killed";
+        else status = "exited";
+      }
     } else {
       const h = s.outputFile ? holders.get(s.outputFile) : null;
       if (h && h.pids.length) {
@@ -803,6 +1337,7 @@ async function collect(states) {
     out.push({
       key: shellKey(s.sessionId, s.taskId),
       kind: "shell",
+      harness: s.harness,
       taskId: s.taskId,
       sessionId: s.sessionId,
       agentId: s.agentId ?? null,
@@ -826,13 +1361,19 @@ async function collect(states) {
     });
   }
   if (schedRaw.length) {
-    const live = await liveClaudeSessions();
-    for (const { sc, sessionId, cwd } of schedRaw) {
-      const alive = live ? live.has(sessionId) : null;
+    const needClaudeLive = schedRaw.some((x) => x.harness !== "antigravity");
+    const claudeLive = needClaudeLive ? await liveClaudeSessions() : null;
+    for (const { sc, harness, sessionId, cwd } of schedRaw) {
+      const alive =
+        harness === "antigravity"
+          ? agyLive ? agyLive.has(sessionId) : null
+          : claudeLive ? claudeLive.has(sessionId) : null;
       const st = scheduleStatus(sc, alive, now);
+      const keyPrefix = sc.kind === "cron" ? "cron" : sc.kind === "timer" ? "timer" : "wake";
       out.push({
-        key: `${sessionId}:${sc.kind === "cron" ? "cron" : "wake"}:${sc.id}`,
+        key: `${sessionId}:${keyPrefix}:${sc.id}`,
         kind: sc.kind,
+        harness,
         taskId: sc.id,
         sessionId,
         cwd: cwd ?? null,
@@ -969,8 +1510,22 @@ export async function activate(ctx) {
     return fromSettings || expandHome(process.env.CLAUDE_CONFIG_DIR) || path.join(os.homedir(), ".claude");
   }
 
+  async function antigravityHome() {
+    let fromSettings = "";
+    try {
+      fromSettings = expandHome((await ctx.readSettings())?.antigravityConfigDir);
+    } catch {
+      /* defaults */
+    }
+    return fromSettings || expandHome(process.env.ANTIGRAVITY_CLI_HOME) || path.join(os.homedir(), ".gemini", "antigravity-cli");
+  }
+
   async function projectsDir() {
     return path.join(await claudeHome(), "projects");
+  }
+
+  async function agyBrainDir() {
+    return path.join(await antigravityHome(), "brain");
   }
 
   /** Locate <projectDir> for a native session id, preferring the cwd slug. */
@@ -1003,20 +1558,36 @@ export async function activate(ctx) {
 
   const projectDirCache = new Map();
 
-  async function statesForSessions(sessionIds, cwd) {
-    const root = await projectsDir();
+  async function statesForSessions(sessions, cwd) {
     const states = [];
-    for (const id of sessionIds) {
-      if (!isUuidish(id)) continue;
-      let dir = projectDirCache.get(id);
-      if (!dir) {
-        dir = await findProjectDir(root, id, cwd);
-        if (dir) projectDirCache.set(id, dir);
+    const claudeIds = sessions.filter((s) => s.harness === "claude-code").map((s) => s.id);
+    const agyIds = sessions.filter((s) => s.harness === "antigravity").map((s) => s.id);
+    if (claudeIds.length) {
+      const root = await projectsDir();
+      for (const id of claudeIds) {
+        if (!isUuidish(id)) continue;
+        let dir = projectDirCache.get(id);
+        if (!dir) {
+          dir = await findProjectDir(root, id, cwd);
+          if (dir) projectDirCache.set(id, dir);
+        }
+        if (!dir) continue;
+        for (const f of await sessionFiles(dir, id)) {
+          const s = await refreshFile(f, "claude-code", id);
+          if (s) states.push(s);
+        }
       }
-      if (!dir) continue;
-      for (const f of await sessionFiles(dir, id)) {
-        const s = await refreshFile(f);
-        if (s) states.push(s);
+    }
+    if (agyIds.length) {
+      const brain = await agyBrainDir();
+      for (const id of agyIds) {
+        if (!isUuidish(id)) continue;
+        const f = path.join(brain, id, ".system_generated", "logs", "transcript.jsonl");
+        const s = await refreshFile(f, "antigravity", id);
+        if (s) {
+          if (cwd && !s.cwd) s.cwd = cwd;
+          states.push(s);
+        }
       }
     }
     return states;
@@ -1026,14 +1597,16 @@ export async function activate(ctx) {
 
   async function statesForRecent(hours) {
     if (globalCache.hours === hours && Date.now() - globalCache.at < GLOBAL_SCAN_TTL_MS) return globalCache.states;
-    const root = await projectsDir();
     const since = Date.now() - hours * 3600_000;
     const states = [];
+
+    // 1) Claude Code transcripts
+    const root = await projectsDir();
     let dirs = [];
     try {
       dirs = await readdir(root, { withFileTypes: true });
     } catch {
-      return states;
+      /* no claude dir */
     }
     for (const d of dirs) {
       if (!d.isDirectory()) continue;
@@ -1060,11 +1633,39 @@ export async function activate(ctx) {
         const id = n.slice(0, -6);
         projectDirCache.set(id, dir);
         for (const sf of await sessionFiles(dir, id)) {
-          const s = await refreshFile(sf);
+          const s = await refreshFile(sf, "claude-code", id);
           if (s) states.push(s);
         }
       }
     }
+
+    // 2) Antigravity transcripts
+    const brain = await agyBrainDir();
+    let agyDirs = [];
+    try {
+      agyDirs = await readdir(brain, { withFileTypes: true });
+    } catch {
+      /* no antigravity dir */
+    }
+    for (const d of agyDirs) {
+      if (!d.isDirectory() || !isUuidish(d.name)) continue;
+      const f = path.join(brain, d.name, ".system_generated", "logs", "transcript.jsonl");
+      let st;
+      try {
+        st = await stat(f);
+      } catch {
+        continue;
+      }
+      const known = files.get(f);
+      const hasOpen =
+        known &&
+        ([...known.shells.values()].some((s) => !s.finishedAt) ||
+          [...known.schedules.values()].some((sc) => !sc.deletedAt && !sc.lostAt));
+      if (st.mtimeMs < since && !hasOpen) continue;
+      const s = await refreshFile(f, "antigravity", d.name);
+      if (s && (s.shells.size || s.schedules.size)) states.push(s);
+    }
+
     globalCache = { at: Date.now(), hours, states };
     return states;
   }
@@ -1073,45 +1674,66 @@ export async function activate(ctx) {
     if (typeof key !== "string" || !key.includes(":")) throw new Error("Invalid shell key");
     const sessionId = key.slice(0, key.indexOf(":"));
     if (!isUuidish(sessionId)) throw new Error("Invalid shell key");
-    const states = await statesForSessions([sessionId], null);
-    const shells = await collect(states);
+    const agyHome = await antigravityHome();
+    const states = await statesForSessions(
+      [
+        { harness: "claude-code", id: sessionId },
+        { harness: "antigravity", id: sessionId },
+      ],
+      null,
+    );
+    const shells = await collect(states, agyHome);
     const shell = shells.find((s) => s.key === key);
     if (!shell) throw new Error("Shell not found");
     return shell;
   }
 
-  ctx.handle("ping", async () => ({ pid: process.pid, claudeHome: await claudeHome(), dataRoot }));
+  ctx.handle("ping", async () => ({
+    pid: process.pid,
+    claudeHome: await claudeHome(),
+    antigravityHome: await antigravityHome(),
+    dataRoot,
+  }));
 
   /**
    * params: { threadId?: string, cwd?: string, hours?: number }
-   *  - threadId: codexhost Thread id (resolved to Claude Code session ids via the mapping store)
+   *  - threadId: codexhost Thread id (resolved to Claude Code / Antigravity session ids via the mapping store)
    *  - otherwise: every shell from transcripts touched within `hours` (default 24), plus any
    *    still-unfinished shells.
    */
   ctx.handle("shells.list", async (params) => {
     const p = params && typeof params === "object" ? params : {};
     const now = Date.now();
+    const agyHome = await antigravityHome();
     if (typeof p.threadId === "string" && p.threadId) {
-      const { ids, cwd, harnessId } = await nativeSessionsForThread(dataRoot, p.threadId);
+      const { sessions, ids, cwd, harnessId } = await nativeSessionsForThread(dataRoot, p.threadId);
       // Fresh web sessions may not be in the mapping store yet; the thread id might itself be a
       // native id (e.g. imported sessions).
-      if (!ids.length && isUuidish(p.threadId)) ids.push(p.threadId);
-      const states = await statesForSessions(ids, cwd ?? p.cwd ?? null);
-      const shells = await collect(states);
-      return { now, scope: "thread", harnessId, sessionIds: ids, shells };
+      if (!sessions.length && isUuidish(p.threadId)) {
+        if (!harnessId || harnessId === "claude-code") sessions.push({ harness: "claude-code", id: p.threadId });
+        if (!harnessId || harnessId === "antigravity") sessions.push({ harness: "antigravity", id: p.threadId });
+      }
+      const states = await statesForSessions(sessions, cwd ?? p.cwd ?? null);
+      const shells = await collect(states, agyHome);
+      const resolvedCwd = cwd ?? p.cwd ?? null;
+      if (resolvedCwd) {
+        for (const s of shells) if (!s.cwd) s.cwd = resolvedCwd;
+      }
+      return { now, scope: "thread", harnessId, sessionIds: ids.length ? ids : sessions.map((s) => s.id), shells };
     }
     const hours = Math.min(24 * 30, Math.max(1, Number(p.hours) || 24));
     const states = await statesForRecent(hours);
-    let shells = await collect(states);
+    let shells = await collect(states, agyHome);
     const since = now - hours * 3600_000;
     shells = shells.filter(
-      (s) => s.status === "running" || (Date.parse(s.endedAt ?? s.startedAt ?? "") || 0) >= since,
+      (s) => s.status === "running" || s.status === "scheduled" || (Date.parse(s.endedAt ?? s.startedAt ?? "") || 0) >= since,
     );
     const index = await buildThreadIndex(dataRoot, new Set(shells.map((s) => s.sessionId)));
     for (const s of shells) {
       const info = index.get(s.sessionId);
       s.threadId = info?.threadId ?? null;
       s.threadTitle = info?.title ?? null;
+      if (!s.cwd && info?.cwd) s.cwd = info.cwd;
     }
     return { now, scope: "all", hours, shells };
   });
@@ -1126,32 +1748,45 @@ export async function activate(ctx) {
       try {
         output = { ...(await readTail(shell.outputFile, bytes)), missing: false };
       } catch {
-        /* file cleaned up by the OS or Claude Code */
+        /* file cleaned up by the OS or agent */
       }
     }
     return { now: Date.now(), shell, output };
   });
 
-  /** params: { key, force?: boolean } — signal the process group holding the shell's output. */
+  /** params: { key, force?: boolean } — signal the process group owning the running shell. */
   ctx.handle("shells.stop", async (params) => {
     const p = params && typeof params === "object" ? params : {};
     const shell = await findShell(p.key);
-    if (shell.status !== "running" || !shell.outputFile) return { ok: false, reason: "not-running" };
+    if (shell.status !== "running") return { ok: false, reason: "not-running" };
     procCache.at = 0; // force a fresh look right before signalling
-    const holders = (await holdersFor([shell.outputFile])).get(shell.outputFile);
-    if (!holders?.pids.length) return { ok: false, reason: "not-running" };
+    psTableCache.at = 0;
+    let holders = null;
+    const forbiddenPgids = new Set();
+    const forbiddenPids = new Set([process.pid, process.ppid]);
+    if (shell.harness === "antigravity") {
+      const agyHome = await antigravityHome();
+      const map = await agyShellHolders(agyHome, [shell]);
+      holders = map.get(shell.key) ?? null;
+      if (holders?.agyPids) for (const pid of holders.agyPids) forbiddenPids.add(pid);
+      if (holders?.agyPgids) for (const g of holders.agyPgids) forbiddenPgids.add(g);
+    } else {
+      if (!shell.outputFile) return { ok: false, reason: "not-running" };
+      holders = (await holdersFor([shell.outputFile])).get(shell.outputFile) ?? null;
+    }
+    if (!holders?.pids?.length) return { ok: false, reason: "not-running" };
     const signal = p.force ? "SIGKILL" : "SIGTERM";
-    const own = new Set([process.pid, process.ppid]);
     let ownPgid = null;
     try {
       // Never signal our own group.
       ownPgid = Number((await run("ps", ["-o", "pgid=", "-p", String(process.pid)])).stdout.trim()) || null;
+      if (ownPgid) forbiddenPgids.add(ownPgid);
     } catch {
       /* ignore */
     }
     const sent = [];
-    for (const g of holders.pgids) {
-      if (!g || g <= 1 || g === ownPgid) continue;
+    for (const g of holders.pgids ?? []) {
+      if (!g || g <= 1 || forbiddenPgids.has(g)) continue;
       try {
         process.kill(-g, signal);
         sent.push(`-${g}`);
@@ -1161,7 +1796,7 @@ export async function activate(ctx) {
     }
     if (!sent.length) {
       for (const pid of holders.pids) {
-        if (own.has(pid)) continue;
+        if (forbiddenPids.has(pid)) continue;
         try {
           process.kill(pid, signal);
           sent.push(String(pid));
@@ -1171,6 +1806,7 @@ export async function activate(ctx) {
       }
     }
     procCache.at = 0;
+    psTableCache.at = 0;
     if (sent.length) {
       stoppedHere.set(shell.key, new Date().toISOString());
       await saveStopped();
